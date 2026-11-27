@@ -7,10 +7,12 @@ This is [llama.cpp](https://github.com/ggml-org/llama.cpp), kept in sync with up
 - **Classifier heads** on the hidden states of the loaded model: yes/no (`noul`), multiple-choice (`choice`) and ordinal (`score`) questions. `llama-classifier` extracts features and trains heads. llama-server answers with them (`POST /classify`), answers questions given in the request without a head, returns pooled hidden states (`POST /features`), scores fixed answers by log-probability (`POST /options`) and trains new heads live (`POST /classify/train`).
 - **llama-server LoRA training** on the loaded model between requests (`--lora-train`, `POST /lora/train`).
 - **MoE expert routing for expert caching:** a selection bias toward chosen experts and a tail skip for non-resident ones (`--moe-selection-bias`, `--moe-resident`, `--moe-tail-skip`), for any MoE architecture.
-- **Residual cut** (`--resid-cut`): projects a few directions out of the hidden state after chosen layers, for tokens within a threshold only, on any architecture; e.g. to remove other languages' directions from a model.
+- **Residual cut, clamp and dynamic steer** (`--resid-cut`): after chosen layers, project a few directions out of the hidden state (for tokens within a threshold only), bound a direction's projection to a range, or add a steering vector gated per token by the hidden state's own projection; on any architecture, in llama-server too. E.g. to remove other languages' directions from a model, or cap a feature instead of shifting every token.
+- **FFN down-projection bias** for architectures without one (`blk.N.ffn_down.bias`, used by `qwen3`): a model narrowed by removing FFN units keeps their mean output at run time.
 - **Lazy MoE experts** (`--lazy-mode experts`): expert tensors are read from the file on demand, so a MoE model larger than RAM runs without thrashing the page cache.
 - **PTQ1_0** (ggml type 143): PrismML's ternary type at group 128, ported from the [PrismML-Eng fork](https://github.com/PrismML-Eng/llama.cpp) with its authorship kept, so their Ternary Bonsai GGUFs load.
-- **IQ3_K / IQ3_KS** (ggml types 144 / 145): the 3-bit types of ik_llama.cpp as carried by [Avalon](https://github.com/freriadoc/Avalon) (MIT), with codec, CPU, CUDA and HIP paths (no Vulkan or Metal), so Avalon's Qwen3.8-Flash-Next files load here after renumbering the types and unpacking the experts.
+- **IQ3_K / IQ3_KS** (ggml types 150 / 151; 144 / 145 until 2026-11-12): the 3-bit types of ik_llama.cpp as carried by [Avalon](https://github.com/freriadoc/Avalon) (MIT), with codec, CPU, CUDA and HIP paths (no Vulkan or Metal), so Avalon's Qwen3.8-Flash-Next files load here after renumbering the types and unpacking the experts. Files written with 144 / 145 must be re-tagged.
+- **Trellis-coded types** (ggml types 144-149: TQ2_T, TQK6, TQK7, TQP5, TQP6, TQP7), ported from [agentionai/llama.cpp](https://gitlab.com/agentionai-group/llama.cpp) with authorship kept, so the Qwen3.8-Flash-Next Gyro GGUFs (trellis-coded routed experts in a Hadamard-rotated basis) load. CPU (AVX2 / AVX-512) and CUDA paths, no Vulkan. See [Trellis-coded types](#trellis-coded-types).
 - **CPU + integrated GPU co-processing** of Q4_0 matrix products for prompt processing on boards whose GPU shares memory with the CPU (`GGML_CPU_COPROC_VULKAN`).
 - **Bolmo / Bwen byte-level models** (arch `bolmo`): conversion, quantization and `llama-bolmo` for generation and per-byte scoring.
 - **KV-cache fold** (`llama-kv-fold`): per-channel key scales and a key offset written into the model, exact for attention, so a 4.5-bit K cache loses about 7–12× less.
@@ -326,6 +328,22 @@ perplexity on Chinese and Russian text rises from 6.6 / 22.6 to about 380,000 (C
 projected along the Chinese and Japanese directions only, with `rcut.thr0`), on English news from 14.03 to 14.41,
 the Greek and Russian prompts are answered in English, and the result matches the same hook in PyTorch.
 
+### Clamp and dynamic steer
+
+The same GGUF may carry two more edits per layer, applied after the threshold cut, in any combination:
+
+- **Clamp** (`llama_set_resid_clamp`; tensors `rcut.cU.<il>` `[k, n_embd]`, `rcut.cmu.<il>`, `rcut.cmin.<il>` /
+  `rcut.cmax.<il>` `[k]`, `rcut.cstr.<il>`): each direction's centred projection a = cUᵀ(h − cmu) is bounded to
+  [cmin, cmax] and the bounded part written back, h += cU((clamp(a, cmin, cmax) − a)·cstr). It caps a feature where
+  it is strong and leaves tokens inside the range unchanged; cmin = cmax = 0 is a full centred projection.
+- **Dynamic steer** (`llama_set_resid_dyn`; tensors `rcut.probe.<il>`, `rcut.steer.<il>` `[n_embd]`,
+  `rcut.sharp.<il>`, `rcut.sthr.<il>`): h += sigmoid(sharp·(probe·h − sthr))·steer, a steering vector applied only
+  to tokens whose own projection on the probe passes the threshold, inside the graph.
+
+Checked on Qwen3-1.7B (CPU) by exact perplexity equivalences: clamp(0, 0) = full projection = cut with an infinite
+threshold; a clamp range that contains every token = no edit; a gate near 1 with v = a gate of 0.5 with 2v; a gate
+near 0 = no edit.
+
 ## Lazy MoE experts (`--lazy-mode experts`)
 
 `--lazy-mode experts` maps every MoE expert tensor and reads it from the file on demand, with the kernel's normal
@@ -346,6 +364,39 @@ CUDA dequantization and matrix-vector products. Not ported: `PQ2_0` (type 142), 
 Ternary-Bonsai-2-2B perplexity: 31.82 on CPU and 31.97 on CUDA, against 31.79 / 31.84 for its `Q2_0` file. On CUDA,
 prompt batches run about 5× slower than `Q2_0`, which has the quantized matrix-matrix kernels that `PTQ1_0` lacks here.
 
+## Trellis-coded types
+
+Six ggml types from [agentionai/llama.cpp](https://gitlab.com/agentionai-group/llama.cpp), ported with the original
+authors on the commits: `TQ2_T` (144, 2.125 bits per weight, group 128), `TQK6` / `TQK7` (145 / 146, 1.625 / 1.875),
+and `TQP5` / `TQP6` / `TQP7` (147-149). They store weights as paths through a trellis whose states decode to values
+through a codebook, which is what the Qwen3.8-Flash-Next Gyro GGUFs use for their routed experts. Ported: codecs,
+CPU dot products (AVX2 / AVX-512), CUDA dequantization, `get_rows`, matrix-vector and matrix-matrix products; the
+`agention.trellis.state_bits` key is checked at load (15-bit states). Not ported: Vulkan kernels. The CPU quantizer
+is the source fork's greedy placeholder, so usable files come from an offline encoder; `llama-quantize` does not
+offer these types. The qwen4exp architecture is listed for Hadamard-rotation verification, and a PLE table given with
+`--ple` must match the model's keys and shape. To make room, IQ3_K / IQ3_KS moved from 144 / 145 to 150 / 151.
+
+Also from that fork and from [halo-box/strix-llama.cpp](https://github.com/halo-box/strix-llama.cpp): freed KV-cache
+cells are zeroed (after in-flight graphs finish), and the CUDA `MUL_MAT_ID` fallback counts on the host.
+
+## DSpine drafter (Qwen3.8-27B)
+
+Tencent's DSpine (`tencent/Qwen3.8-27B-DSpine-b16`, arXiv 2609.36173) is a 5-layer block drafter that proposes 15
+tokens per step and passes each position's predicted predecessor through every layer. The support is AjHomelab's
+`dspine` branch of `Ajay9o9/llama.cpp`: a DFlash variant detected by its `dspine_codebook` tensor, with the bridge write
+after every layer (`src/models/dspine.cpp`) and the last-write refinement packed as the DFlash2 selector lattice, so the
+existing DFlash2 driver picks the chain.
+
+```
+python convert_hf_to_gguf.py Qwen3.8-27B-DSpine-b16 --target-model-dir Qwen3.8-27B --outtype bf16 --outfile dspine-bf16.gguf
+llama-server -m Qwen3.8-27B-Q8_0.gguf -md dspine-Q4_K_M.gguf --spec-type draft-dflash --spec-draft-n-max 15 --jinja
+```
+
+`--target-model-dir` needs only the target's `config.json` and tokenizer. On a loaded desktop CPU (Q8_0 target,
+temperature 0) the output matched the run without a draft exactly. A code prompt accepted 66% of drafted tokens
+(10.9 tokens per verify, 3.2x; the Q4_K_M drafter 53%, 2.6x). Prose accepted 13% and ran slightly slower on the CPU,
+where checking 16 tokens costs real compute. GPU speed is not measured here.
+
 ## Other changes
 
 - **`ngram-cache` speculative drafter in llama-server:** the context cache is reset per request (a slot used to keep
@@ -361,5 +412,10 @@ prompt batches run about 5× slower than `Q2_0`, which has the quantized matrix-
 - **Embeddings on `qwen4exp` and `deepseek4`:** the MTP hidden-state width (`llama_model_n_embd_nextn`) is separate from
   the embeddings output width, so embeddings readouts (`--embeddings`, `llama-embedding`) no longer read past the end of
   the output and abort.
+- **FFN down-projection bias:** the generic tensor pass loads `blk.N.ffn_down.bias` (`[n_embd]`, F32) for any
+  architecture that has no down bias of its own, and the `qwen3` graph adds it. A model narrowed by removing FFN units
+  stores their mean output there (mean replacement folded into a bias); other graphs ignore it for now.
+- **`llama-classifier train`:** a training line without a `"term"` field is accepted again (it had been rejected as
+  missing its label since span pooling was added).
 - **Vulkan `mul_mmq`:** the compute loop no longer runs k steps past the end of the matrix, which multiplied stale shared
   memory and returned NaN on drivers that keep earlier shared-memory contents (Raspberry Pi 5, v3dv).

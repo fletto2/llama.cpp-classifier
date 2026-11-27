@@ -56,6 +56,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
+        ggml-cpu/ffn-sparse.cpp
         )
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
@@ -667,7 +668,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
 
         set(GGML_CPU_KLEIDIAI_AARCH64 OFF)
         if (GGML_SYSTEM_ARCH STREQUAL "ARM" AND
-            (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$") AND
+            (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android|OHOS)$") AND
             (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64|arm64-v8a)$" OR
              CMAKE_OSX_ARCHITECTURES MATCHES "arm64" OR
              CMAKE_GENERATOR_PLATFORM_LWR STREQUAL "arm64" OR
