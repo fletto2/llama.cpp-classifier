@@ -37,6 +37,7 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/mmv-kepler.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -2047,6 +2048,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     // broadcast factors
     const int64_t r2 = ne12/ne02;
     const int64_t r3 = ne13/ne03;
+    const int  dev_cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const bool kepler_cublas = GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_cc < 500;
 
     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
@@ -2074,6 +2077,16 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
         // there is no broadcast and src0, src1 are contiguous across dims 2, 3
         // use cublasGemmStridedBatchedEx
+        if (compute_type == GGML_TYPE_F32 && kepler_cublas) {
+            // the *Ex batched GEMMs need compute capability 5.0 (CUBLAS_STATUS_ARCH_MISMATCH on Kepler)
+            CUBLAS_CHECK(
+            cublasSgemmStridedBatched(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                    ne01, ne11, ne10,
+                    (const float *) alpha, (const float *) src0_ptr, s01, sma,
+                                           (const float *) src1_ptr, s11, smb,
+                    (const float *) beta,  (float       *)  dst_ptr, ldc, ne1*ldc,
+                    ne12*ne13));
+        } else
         CUBLAS_CHECK(
         cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                 ne01, ne11, ne10,
@@ -2112,6 +2125,15 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
         CUDA_CHECK(cudaGetLastError());
 
+        if (compute_type == GGML_TYPE_F32 && kepler_cublas) {
+            CUBLAS_CHECK(
+            cublasSgemmBatched(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                    ne01, ne11, ne10,
+                    (const float *) alpha, (const float **) (ptrs_src.get() + 0*ne23), s01,
+                                           (const float **) (ptrs_src.get() + 1*ne23), s11,
+                    (const float *) beta,  (      float **) (ptrs_dst.get() + 0*ne23), ldc,
+                    ne23));
+        } else
         CUBLAS_CHECK(
         cublasGemmBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                 ne01, ne11, ne10,
@@ -2268,6 +2290,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+        return false;
+    }
+    if (ggml_cuda_should_use_mmv_kepler(src0, src1, dst, cc)) {   // K80 (no dp4a): fp32-FMA matrix-vector kernels
+        ggml_cuda_mul_mat_vec_kepler(ctx, src0, src1, dst);
         return false;
     }
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
@@ -4320,6 +4346,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                 }
 #endif // GGML_USE_MUSA
+                // Below cc 610 dense quantized MUL_MAT with several src1 columns goes to dequantize + cuBLAS (no MMQ),
+                // and a src0 that is not contiguously allocated needs a non-contiguous converter, which the K-quants
+                // and IQ types lack (GGML_ASSERT(convert_func != nullptr) in ggml_cuda_mul_mat_cublas_impl): leave
+                // those to another backend.
+                if (op->op == GGML_OP_MUL_MAT && GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_DP4A &&
+                        ggml_is_quantized(a->type) && !ggml_is_contiguously_allocated(a) &&
+                        (fast_fp16_hardware_available(cc_dev) ? (void *) ggml_get_to_fp16_nc_cuda(a->type)
+                                                              : (void *) ggml_get_to_fp32_nc_cuda(a->type)) == nullptr) {
+                    return false;
+                }
                 switch (a->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
