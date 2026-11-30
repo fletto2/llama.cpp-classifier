@@ -4346,6 +4346,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                 }
 #endif // GGML_USE_MUSA
+                // Below cc 610 dense quantized MUL_MAT with several src1 columns goes to dequantize + cuBLAS (no MMQ),
+                // and a src0 that is not contiguously allocated needs a non-contiguous converter, which the K-quants
+                // and IQ types lack (GGML_ASSERT(convert_func != nullptr) in ggml_cuda_mul_mat_cublas_impl): leave
+                // those to another backend.
+                if (op->op == GGML_OP_MUL_MAT && GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_DP4A &&
+                        ggml_is_quantized(a->type) && !ggml_is_contiguously_allocated(a) &&
+                        (fast_fp16_hardware_available(cc_dev) ? (void *) ggml_get_to_fp16_nc_cuda(a->type)
+                                                              : (void *) ggml_get_to_fp32_nc_cuda(a->type)) == nullptr) {
+                    return false;
+                }
                 switch (a->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:

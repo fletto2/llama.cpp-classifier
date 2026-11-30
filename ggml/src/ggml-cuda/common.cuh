@@ -834,7 +834,43 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
     return __dp4a(a, b, c);
-#else // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
+#elif defined(__CUDA_ARCH__) && defined(GGML_CUDA_DP4A_EMU_C)
+    const int8_t * a8 = (const int8_t *) &a;
+    const int8_t * b8 = (const int8_t *) &b;
+    return c + a8[0]*b8[0] + a8[1]*b8[1] + a8[2]*b8[2] + a8[3]*b8[3];
+#elif defined(__CUDA_ARCH__) && defined(GGML_CUDA_DP4A_EMU_XMAD)
+    // wllm fork (Pascal / Maxwell): PRMT sign-extends byte pairs into 16-bit halves, two 16-bit multiply-adds per pair,
+    // 8 instructions that GP100 issues at about twice the rate of the four VMADs below. Bit-exact. From Scream-P100's
+    // engine/p100_compat.h (MIT, Megla123/Scream-P100), which credits KaneQuah's llama.cpp fork.
+    int a01, a23, b01, b23;
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(a01) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0xB3A2;" : "=r"(a23) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(b01) : "r"(b));
+    asm("prmt.b32 %0, %1, 0, 0xB3A2;" : "=r"(b23) : "r"(b));
+    asm("{ .reg .s16 al,ah,bl,bh;\n\t"
+        "mov.b32 {al,ah}, %1;\n\t"
+        "mov.b32 {bl,bh}, %2;\n\t"
+        "mad.wide.s16 %0, al, bl, %3;\n\t"
+        "mad.wide.s16 %0, ah, bh, %0;\n\t}"
+        : "=r"(c) : "r"(a01), "r"(b01), "r"(c));
+    asm("{ .reg .s16 al,ah,bl,bh;\n\t"
+        "mov.b32 {al,ah}, %1;\n\t"
+        "mov.b32 {bl,bh}, %2;\n\t"
+        "mad.wide.s16 %0, al, bl, %3;\n\t"
+        "mad.wide.s16 %0, ah, bh, %0;\n\t}"
+        : "=r"(c) : "r"(a23), "r"(b23), "r"(c));
+    return c;
+#elif defined(__CUDA_ARCH__)
+    // wllm fork: cards without dp4a (Kepler, Maxwell, GP100): four byte-selecting video multiply-adds instead of the
+    // C form (about 12 instructions plus 4 per sum). The accumulator is an input and the sum a fresh output (CUDA 11.4
+    // rejects the "+&r" constraint Scream-P100 uses). Bit-exact. From Scream-P100's engine/p100_compat.h (MIT, Megla123/Scream-P100).
+    // -DGGML_CUDA_DP4A_EMU_XMAD selects the PRMT / XMAD form, -DGGML_CUDA_DP4A_EMU_C the old C form.
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %3;" : "=r"(c) : "r"(a), "r"(b), "r"(c));
+    asm("vmad.s32.s32.s32 %0, %1.b1, %2.b1, %3;" : "=r"(c) : "r"(a), "r"(b), "r"(c));
+    asm("vmad.s32.s32.s32 %0, %1.b2, %2.b2, %3;" : "=r"(c) : "r"(a), "r"(b), "r"(c));
+    asm("vmad.s32.s32.s32 %0, %1.b3, %2.b3, %3;" : "=r"(c) : "r"(a), "r"(b), "r"(c));
+    return c;
+#else
     const int8_t * a8 = (const int8_t *) &a;
     const int8_t * b8 = (const int8_t *) &b;
     return c + a8[0]*b8[0] + a8[1]*b8[1] + a8[2]*b8[2] + a8[3]*b8[3];
