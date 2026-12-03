@@ -303,6 +303,8 @@ struct llama_hparams {
     // width of the MTP hidden state (t_h_nextn) handed to a draft context (0 = use n_embd_out());
     // wider than the output embeddings for hyper-connection models (hc * n_embd)
     uint32_t n_embd_nextn_impl = 0;
+    // output vocabulary size (0 = use the tokenizer vocabulary size)
+    uint32_t n_vocab_out_impl = 0;
 
     uint32_t dflash_block_size       = 0;
     uint32_t dflash_conv_kernel_size = 0;
