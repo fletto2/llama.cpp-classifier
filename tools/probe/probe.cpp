@@ -51,13 +51,13 @@ using json = nlohmann::ordered_json;
 struct args_t {
     std::string model, prompt, prompts, controls, mean_text, mean_cache, out, vectors, band;
     int32_t ngl = 0, threads = 4, n_ctx = 512, topk = 20, mean_chunks = 32;
-    bool gamma = true;
+    bool gamma = true, latin = false;
 };
 
 static void usage() {
     fprintf(stderr,
         "usage: llama-probe -m model.gguf (-p TEXT | --prompts in.jsonl) [--controls ctl.jsonl] [--band LO-HI] [--topk K]\n"
-        "                   [--mean-text corpus.txt [--mean-cache file] [--mean-chunks N]] [--no-gamma] [--out out.jsonl]\n"
+        "                   [--mean-text corpus.txt [--mean-cache file] [--mean-chunks N]] [--no-gamma] [--latin] [--out out.jsonl]\n"
         "                   [--vectors prefix] [-ngl N] [-t N] [-c N]\n");
     exit(1);
 }
@@ -77,6 +77,7 @@ static args_t parse(int argc, char ** argv) {
         else if (k == "--mean-cache") a.mean_cache = val();
         else if (k == "--mean-chunks") a.mean_chunks = std::stoi(val());
         else if (k == "--no-gamma") a.gamma = false;
+        else if (k == "--latin") a.latin = true;
         else if (k == "--out") a.out = val();
         else if (k == "--vectors") a.vectors = val();
         else if (k == "-ngl" || k == "--n-gpu-layers") a.ngl = std::stoi(val());
@@ -123,6 +124,27 @@ static std::vector<float> to_f32(const ggml_tensor * t) {
         tr->to_float(raw.data() + r * t->nb[1], out.data() + r * ne0, ne0);
     }
     return out;
+}
+
+// every code point ASCII or Latin-1 / Latin Extended-A/B (U+0000..U+024F), and valid UTF-8
+static bool latin_piece(const std::string & p) {
+    size_t i = 0;
+    bool any = false;
+    while (i < p.size()) {
+        const unsigned char c = p[i];
+        uint32_t cp; int n;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
+        else return false;
+        if (i + n > p.size()) return false;
+        for (int k = 1; k < n; k++) { if ((p[i + k] & 0xC0) != 0x80) return false; cp = (cp << 6) | (p[i + k] & 0x3F); }
+        if (cp > 0x24F) return false;
+        if (cp > ' ') any = true;
+        i += n;
+    }
+    return any;
 }
 
 static double dot(const float * a, const float * b, int64_t n) {
@@ -188,6 +210,12 @@ struct prober {
             Unorm[v] = (float) std::sqrt(dot(r, r, n_embd)) + 1e-9f;
         }
         if (a.gamma && model->output_norm) gamma = to_f32(model->output_norm);
+        if (a.latin) {
+            nonlatin.assign(n_vocab, 0);
+            int nl = 0;
+            for (int32_t v = 0; v < n_vocab; v++) if (!latin_piece(common_token_to_piece(vocab, v, true))) { nonlatin[v] = 1; nl++; }
+            fprintf(stderr, "llama-probe: --latin drops %d of %d tokens from the readout\n", nl, n_vocab);
+        }
     }
     ~prober() { llama_free(ctx); llama_model_free(model); }
 
@@ -284,7 +312,9 @@ struct prober {
         for (int32_t v = 0; v < n_vocab; v++) s[v] = (float) (dot(U.data() + (int64_t) v * n_embd, r.data(), n_embd) / (Unorm[v] * rn));
         return s;
     }
+    std::vector<uint8_t> nonlatin;        // --latin: tokens whose piece is not Latin script
     bool skip(llama_token v) const {
+        if (!nonlatin.empty() && nonlatin[v]) return true;
         return llama_vocab_get_attr(vocab, v) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNUSED | LLAMA_TOKEN_ATTR_UNKNOWN);
     }
 };
@@ -374,7 +404,7 @@ int main(int argc, char ** argv) {
             {"centred", !pr.mean.empty()}, {"readout", ro},
         };
         if (!cdir.empty()) o["ctrl"] = cj;
-        fprintf(out, "%s\n", o.dump().c_str());
+        fprintf(out, "%s\n", o.dump(-1, ' ', false, json::error_handler_t::replace).c_str());
         fflush(out);
         if (vf) { fwrite(c.data(), sizeof(float), c.size(), vf); vid << it.id << "\n"; }
     }
