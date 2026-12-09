@@ -58,15 +58,18 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         super().dequant_model()
 
     def set_vocab(self):
+        # draft converters (DFlash, EAGLE3) call this unbound with their own model as self, so resolve the parent
+        # handler from this class's MRO instead of super()
+        parent = next(c for c in Qwen4ExpTextModel.__mro__[1:] if "set_vocab" in c.__dict__)
         # no tokenizer.json at the root: load the one in tokenizer-compat/
         compat = self.dir_model / "tokenizer-compat"
         if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
-            super().set_vocab()
+            parent.set_vocab(self)
             return
         dir_model = self.dir_model
         self.dir_model = compat
         try:
-            super().set_vocab()
+            parent.set_vocab(self)
         finally:
             self.dir_model = dir_model
 
