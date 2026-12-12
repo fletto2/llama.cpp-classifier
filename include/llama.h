@@ -1781,6 +1781,9 @@ extern "C" {
     // wllm: resume training. Queue an optimizer-state file (ggml_opt_state_save format); it is applied at the next
     // training step, after llama_opt_init. Returns false if the file cannot be read.
     LLAMA_API bool llama_opt_state_load(struct llama_context * lctx, const char * fname);
+    // wllm: write the optimizer state (moments, step, trainable tensors, n_kv caller integers); call between steps
+    LLAMA_API bool llama_opt_state_save(struct llama_context * lctx, const char * fname,
+                                        const char ** kv_keys, const int64_t * kv_vals, int n_kv);
     // wllm: the next llama_opt_epoch starts its training part at datapoint idata (0 = from the start); reset after use
     LLAMA_API void llama_opt_set_start(struct llama_context * lctx, int64_t idata);
 

@@ -35,6 +35,9 @@ struct server_lora_train_job {
     int32_t     n_ctx  = 256;
     std::string targets;
     uint32_t    seed   = 42;
+    int32_t     save_every = 0;  // wllm: write the optimizer state every N steps to <path>.opt.gguf (0 = off)
+    std::string resume_path;     // wllm: optimizer-state file to resume from ("resume": file name in --lora-train-dir)
+    int64_t     resume_step = 0;
     bool        shared = false;  // "priority": "idle" (default) trains only while no request is processed,
                                  // "shared" also between the decode rounds of running requests
 

@@ -230,6 +230,7 @@ struct llama_context {
 
     // TODO: more flexible combinations of logical/physical batch size and context size
     bool opt_state_load(const char * fname);
+    bool opt_state_save(const char * fname, const char ** kv_keys, const int64_t * kv_vals, int n_kv);
     void opt_set_start(int64_t idata) { opt_idata_start = idata; }
     int64_t opt_idata_start = 0;
 

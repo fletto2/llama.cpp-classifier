@@ -1,3 +1,4 @@
+#include "gguf.h"
 #include "server-lora-train.h"
 
 #include "../../src/llama-ext.h" // staging API: LoRA training
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
+#include <functional>
 
 json server_lora_train_job::to_json() const {
     json j = {
@@ -24,12 +26,20 @@ json server_lora_train_job::to_json() const {
         {"priority",   shared ? "shared" : "idle"},
         {"register",   do_register},
         {"n_tokens",   (int64_t) tokens.size()},
+        {"save_every", save_every},
         {"loss_first", loss_first},
         {"loss_last",  loss_last},
         {"loss_epoch", loss_epoch},
     };
     if (!path.empty()) {
         j["path"] = path;
+        if (save_every > 0) {
+            j["state_path"] = path + ".opt.gguf";
+        }
+    }
+    if (!resume_path.empty()) {
+        j["resumed_from"] = resume_path;
+        j["resume_step"]  = resume_step;
     }
     if (!error.empty()) {
         j["error"] = error;
@@ -135,6 +145,38 @@ int server_lora_train::start(llama_model * model, const llama_vocab * vocab, con
                                     std::to_string(n_windows(*j)) + " windows x " + std::to_string(j->epochs) +
                                     " epochs), over the server limit of " + std::to_string(limits.max_steps) + " (--lora-train-max-steps)");
     }
+    // wllm: optimizer-state checkpoints
+    j->save_every = json_value(body, "save_every", 0);
+    if (j->save_every < 0) {
+        throw std::invalid_argument("save_every must be >= 0");
+    }
+    const std::string resume = json_value(body, "resume", std::string());
+    if (!resume.empty()) {
+        if (!fs_validate_filename(resume)) {
+            throw std::invalid_argument("\"resume\" must be a plain file name in the --lora-train-dir directory");
+        }
+        j->resume_path = (std::filesystem::path(dir) / resume).string();
+        struct gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
+        gguf_context * g = gguf_init_from_file(j->resume_path.c_str(), gp);
+        if (!g) {
+            throw std::invalid_argument("cannot read the optimizer state " + j->resume_path);
+        }
+        auto kv = [&](const char * k) -> int64_t {
+            const int64_t id = gguf_find_key(g, (std::string("opt.kv.") + k).c_str());
+            return id < 0 ? INT64_MIN : gguf_get_val_i64(g, id);
+        };
+        const int64_t s_rank = kv("rank"), s_alpha = kv("alpha_x1e6"), s_ctx = kv("n_ctx"), s_ntok = kv("n_tokens"),
+                      s_targets = kv("targets_hash"), s_step = kv("step");
+        gguf_free(g);
+        if (s_rank != j->rank || s_alpha != (int64_t) llroundf(j->alpha * 1e6f) || s_ctx != j->n_ctx ||
+            s_ntok != (int64_t) j->tokens.size() || s_targets != (int64_t) std::hash<std::string>{}(j->targets)) {
+            throw std::invalid_argument("the optimizer state was saved by a job with other rank, alpha, n_ctx, targets or training data");
+        }
+        if (s_step < 0 || s_step >= j->n_steps) {
+            throw std::invalid_argument("the optimizer state is at step " + std::to_string(s_step) + ", the job has " + std::to_string(j->n_steps));
+        }
+        j->resume_step = s_step;
+    }
     j->id = next_id++;
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
@@ -189,11 +231,17 @@ void server_lora_train::setup() {
         /*optimizer_type  =*/ GGML_OPT_OPTIMIZER_TYPE_ADAMW,
     };
     llama_opt_init(ctx, model, lop);
+    if (!job->resume_path.empty()) {
+        if (!llama_opt_state_load(ctx, job->resume_path.c_str())) {
+            throw std::runtime_error("cannot read the optimizer state " + job->resume_path);
+        }
+        job->step = job->resume_step;   // the adapter tensors and moments are restored at the next step
+    }
 
     result_train = ggml_opt_result_init();
     result_eval  = ggml_opt_result_init();
     epoch_loss_sum = 0.0;
-    epoch_steps    = 0;
+    epoch_steps    = job->step % n_windows(*job);
     job->status     = "running";
     job->t_start_us = ggml_time_us();
 }
@@ -228,6 +276,14 @@ llama_adapter_lora * server_lora_train::step() {
             throw std::runtime_error("the loss is not finite (lr too high?)");
         }
         job->step++;
+        if (job->save_every > 0 && job->step % job->save_every == 0 && job->step < job->n_steps) {
+            const char *  keys[7] = { "step", "rank", "alpha_x1e6", "n_ctx", "n_tokens", "targets_hash", "seed" };
+            const int64_t vals[7] = { job->step, job->rank, (int64_t) llroundf(job->alpha * 1e6f), job->n_ctx,
+                                      (int64_t) job->tokens.size(), (int64_t) std::hash<std::string>{}(job->targets), job->seed };
+            if (!llama_opt_state_save(ctx, (job->path + ".opt.gguf").c_str(), keys, vals, 7)) {
+                throw std::runtime_error("cannot write the optimizer state " + job->path + ".opt.gguf");
+            }
+        }
         job->loss_last = loss;
         if (job->loss_first < 0.0) {
             job->loss_first = loss;

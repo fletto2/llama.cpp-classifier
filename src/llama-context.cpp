@@ -4647,6 +4647,11 @@ void llama_context::opt_epoch_iter(
     }
 }
 
+bool llama_context::opt_state_save(const char * fname, const char ** kv_keys, const int64_t * kv_vals, int n_kv) {
+    GGML_ASSERT(opt_ctx && "llama_opt_init first");
+    return ggml_opt_state_save(opt_ctx, fname, /*with_params =*/ true, kv_keys, kv_vals, n_kv);
+}
+
 bool llama_context::opt_state_load(const char * fname) {
     GGML_ASSERT(opt_ctx && "llama_opt_init first");
     return ggml_opt_state_load(opt_ctx, fname);
@@ -5496,6 +5501,10 @@ void llama_opt_init(struct llama_context * ctx, struct llama_model * model, stru
 
 bool llama_opt_state_load(struct llama_context * ctx, const char * fname) {
     return ctx->opt_state_load(fname);
+}
+
+bool llama_opt_state_save(struct llama_context * ctx, const char * fname, const char ** kv_keys, const int64_t * kv_vals, int n_kv) {
+    return ctx->opt_state_save(fname, kv_keys, kv_vals, n_kv);
 }
 
 void llama_opt_set_start(struct llama_context * ctx, int64_t idata) {
