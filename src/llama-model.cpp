@@ -2563,6 +2563,28 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    // wllm row-subset head: a GGUF with an `output_rows` tensor (I64 [K], strictly increasing token ids) stores only
+    // those K rows of output.weight; the graph scatters their logits into the full vocabulary, the rest at -inf
+    // (build_logits). Any architecture whose head is LLM_TENSOR_OUTPUT.weight; the token table is untouched.
+    if (tn.tensor == LLM_TENSOR_OUTPUT && tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 &&
+            !(flags & TENSOR_SKIP) && ne.size() == 2) {
+        const int64_t rid = gguf_find_tensor(ml.metadata, "output_rows");
+        if (rid != -1) {
+            const int64_t k = gguf_get_tensor_ne(ml.metadata, rid)[0];
+            const int64_t n_embd_head = *ne.begin();
+            output_rows = ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, nullptr,
+                LLM_TN_IMPL(tn.arch, LLM_TENSOR_OUTPUT_ROWS, nullptr, -1, -1), {k}, 0);
+            if (output_rows == nullptr || output_rows->type != GGML_TYPE_I64) {
+                throw std::runtime_error("output_rows must be an I64 tensor");
+            }
+            LLAMA_LOG_INFO("%s: row-subset output head: %lld of %lld rows\n", __func__, (long long) k, (long long) *(ne.begin() + 1));
+            return ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                tn, {n_embd_head, k}, flags);
+        }
+    }
+
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
