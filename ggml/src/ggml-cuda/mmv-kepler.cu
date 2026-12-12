@@ -457,7 +457,12 @@ bool ggml_cuda_should_use_mmv_kepler(const ggml_tensor * src0, const ggml_tensor
     // GGML_CUDA_NO_KEPLER_Q4K / _Q6K / _Q3K: that type back to MMVQ (A/B in one build)
     static const bool no_q4k = getenv("GGML_CUDA_NO_KEPLER_Q4K") != nullptr;
     static const bool no_q6k = getenv("GGML_CUDA_NO_KEPLER_Q6K") != nullptr;
-    static const bool no_q3k = getenv("GGML_CUDA_NO_KEPLER_Q3K") != nullptr;
+    // Q3_K on sm_60+ goes to MMVQ by default: on a P100 (tch1 1.7B imQ3_K_M tg128, same session) MMVQ 130.4 tok/s vs
+    // this kernel 118.4 and a shared-memory staged variant 124.3, while Q4_K and Q6_K stay faster here (Q4_K_M: 131.6
+    // vs 116.3 with Q4_K on MMVQ). GGML_CUDA_KEPLER_Q3K forces this kernel back for A/B; K80 (sm_37) is unchanged.
+    static const bool force_q3k  = getenv("GGML_CUDA_KEPLER_Q3K") != nullptr;
+    static const bool env_no_q3k = getenv("GGML_CUDA_NO_KEPLER_Q3K") != nullptr;
+    const bool no_q3k = env_no_q3k || (cc >= 600 && !force_q3k);
     const bool q4k = src0->type == GGML_TYPE_Q4_K && !no_q4k;
     const bool q6k = src0->type == GGML_TYPE_Q6_K && !no_q6k;
     const bool q3k = src0->type == GGML_TYPE_Q3_K && !no_q3k;
