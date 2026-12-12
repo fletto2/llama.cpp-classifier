@@ -185,6 +185,21 @@ extern "C" {
     // must be called exactly once prior to calling ggml_opt_eval
     GGML_API void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward);
 
+    // optimizer-state checkpoint (wllm): save the optimizer moments (AdamW m, v), the step counter and, if with_params,
+    // the trainable parameters themselves (small for LoRA) to a GGUF file, plus n_kv caller integers (data position,
+    // epoch, ...). Valid once the optimizer graph has been allocated (after the first ggml_opt_alloc with backward) and
+    // at an optimizer-step boundary (no partly accumulated gradient). Returns false on error.
+    GGML_API bool    ggml_opt_state_save(ggml_opt_context_t opt_ctx, const char * fname, bool with_params,
+                                         const char ** kv_keys, const int64_t * kv_vals, int n_kv);
+    // queue a state file written by ggml_opt_state_save; it is applied by the next ggml_opt_alloc with backward, when
+    // the moments exist (parameters matched by name, with the trainable-node index as fallback; shapes must match).
+    // Returns false if the file cannot be read.
+    GGML_API bool    ggml_opt_state_load(ggml_opt_context_t opt_ctx, const char * fname);
+    // an integer saved with the state (kv_keys of ggml_opt_state_save), or def if absent / nothing loaded
+    GGML_API int64_t ggml_opt_state_get_i64(ggml_opt_context_t opt_ctx, const char * key, int64_t def);
+    // optimizer steps taken so far (1-based counter used for AdamW bias correction)
+    GGML_API int64_t ggml_opt_get_iter(ggml_opt_context_t opt_ctx);
+
     // do forward pass, increment result if not NULL, do backward pass if allocated
     GGML_API void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result);
 

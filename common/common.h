@@ -668,6 +668,9 @@ struct common_params {
     struct lr_opt lr;
     enum ggml_opt_optimizer_type optimizer = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
     float val_split = 0.05f; // fraction of the data used for the validation set
+    int32_t     opt_save_every     = 0;  // wllm: > 0: write the optimizer state every N datapoints (finetune)
+    std::string opt_state_file;          // wllm: optimizer-state file written by --save-every (default: <out>.opt.gguf)
+    std::string opt_resume;              // wllm: optimizer-state file to resume from
     int32_t     lora_train_rank    = 0;  // > 0: train a new LoRA adapter of this rank instead of the full model
     float       lora_train_alpha   = 0;  // 0 = rank
     std::string lora_train_targets = ""; // comma-separated weight names, empty = attention + FFN matrices

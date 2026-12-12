@@ -1778,6 +1778,12 @@ extern "C" {
 
     LLAMA_API void llama_opt_init(struct llama_context * lctx, struct llama_model * model, struct llama_opt_params lopt_params);
 
+    // wllm: resume training. Queue an optimizer-state file (ggml_opt_state_save format); it is applied at the next
+    // training step, after llama_opt_init. Returns false if the file cannot be read.
+    LLAMA_API bool llama_opt_state_load(struct llama_context * lctx, const char * fname);
+    // wllm: the next llama_opt_epoch starts its training part at datapoint idata (0 = from the start); reset after use
+    LLAMA_API void llama_opt_set_start(struct llama_context * lctx, int64_t idata);
+
     LLAMA_API void llama_opt_epoch(
             struct llama_context    * lctx,
             ggml_opt_dataset_t        dataset,

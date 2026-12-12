@@ -1,19 +1,57 @@
+#include "gguf.h"
 #include "arg.h"
 #include "common.h"
 #include "log.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: LoRA training
 
+#include <cinttypes>
 #include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <string>
 #include <vector>
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267)  // possible loss of data
 #endif
+
+// wllm: optimizer-state checkpoints (--save-every N, --resume FILE)
+static int64_t     g_save_every   = 0;   // datapoints
+static int64_t     g_ubatch_per_dp = 1;  // ubatches per datapoint (n_ctx / n_ubatch)
+static unsigned    g_epoch        = 0;
+static std::string g_state_file;
+
+static void callback_train_save(bool train, ggml_opt_context_t opt_ctx, ggml_opt_dataset_t dataset, ggml_opt_result_t result,
+                                int64_t ibatch, int64_t ibatch_max, int64_t t_start_us) {
+    ggml_opt_epoch_callback_progress_bar(train, opt_ctx, dataset, result, ibatch, ibatch_max, t_start_us);
+    if (!train || g_save_every <= 0 || ibatch % g_ubatch_per_dp != 0) {
+        return;
+    }
+    const int64_t idata = ibatch / g_ubatch_per_dp;   // datapoints of this epoch done
+    if (idata % g_save_every != 0) {
+        return;
+    }
+    const char *  keys[2] = { "epoch", "idata" };
+    const int64_t vals[2] = { (int64_t) g_epoch, idata };
+    if (!ggml_opt_state_save(opt_ctx, g_state_file.c_str(), /*with_params =*/ true, keys, vals, 2)) {
+        fprintf(stderr, "\n%s: optimizer state not saved at datapoint %" PRId64 "\n", __func__, idata);
+    }
+}
+
+static int64_t state_kv_i64(const std::string & fname, const char * key, int64_t def) {
+    struct gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(fname.c_str(), gp);
+    if (!g) {
+        return def;
+    }
+    const int64_t id = gguf_find_key(g, (std::string("opt.kv.") + key).c_str());
+    const int64_t v = id < 0 ? def : gguf_get_val_i64(g, id);
+    gguf_free(g);
+    return v;
+}
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
@@ -103,9 +141,30 @@ int main(int argc, char ** argv) {
     ggml_opt_result_t result_train = ggml_opt_result_init();
     ggml_opt_result_t result_eval  = ggml_opt_result_init();
 
-    for (lr.epoch = 0; lr.epoch < lr.epochs; ++lr.epoch) {
+    g_save_every    = params.opt_save_every;
+    g_ubatch_per_dp = std::max<int64_t>(1, llama_n_ctx(ctx) / params.n_ubatch);
+    g_state_file    = !params.opt_state_file.empty() ? params.opt_state_file
+                    : (params.out_file.empty() ? std::string(train_lora ? "lora-adapter.gguf" : "model-finetuned.gguf") : params.out_file) + ".opt.gguf";
+    unsigned epoch0 = 0;
+    if (!params.opt_resume.empty()) {
+        if (!llama_opt_state_load(ctx, params.opt_resume.c_str())) {
+            LOG_ERR("%s: cannot read optimizer state %s\n", __func__, params.opt_resume.c_str());
+            return 1;
+        }
+        epoch0 = (unsigned) state_kv_i64(params.opt_resume, "epoch", 0);
+        int64_t idata0 = state_kv_i64(params.opt_resume, "idata", 0);
+        if (idata0 >= idata_split) {   // the saved epoch was complete
+            ++epoch0;
+            idata0 = 0;
+        }
+        llama_opt_set_start(ctx, idata0);
+        LOG_INF("%s: resuming from %s at epoch %u, datapoint %" PRId64 "\n", __func__, params.opt_resume.c_str(), epoch0, idata0);
+    }
+
+    for (lr.epoch = epoch0; lr.epoch < lr.epochs; ++lr.epoch) {
+        g_epoch = lr.epoch;
         llama_opt_epoch(ctx, dataset, result_train, result_eval, idata_split,
-                        ggml_opt_epoch_callback_progress_bar, ggml_opt_epoch_callback_progress_bar);
+                        callback_train_save, ggml_opt_epoch_callback_progress_bar);
         fprintf(stderr, "\n");
 
         ggml_opt_result_reset(result_train);

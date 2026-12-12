@@ -229,6 +229,10 @@ struct llama_context {
     void opt_init(struct llama_model * model, struct llama_opt_params lopt_params);
 
     // TODO: more flexible combinations of logical/physical batch size and context size
+    bool opt_state_load(const char * fname);
+    void opt_set_start(int64_t idata) { opt_idata_start = idata; }
+    int64_t opt_idata_start = 0;
+
     void opt_epoch(
             ggml_opt_dataset_t      dataset,
             ggml_opt_result_t       result_train,

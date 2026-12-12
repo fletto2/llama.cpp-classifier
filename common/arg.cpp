@@ -4823,6 +4823,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, int epochs) { params.lr.epochs = epochs; }
     ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
     add_opt(common_arg(
+        {"--save-every"}, "N",
+        "write the optimizer state (AdamW moments, step, trainable tensors, data position) every N training datapoints, for --resume (default: off)",
+        [](common_params & params, int n) { params.opt_save_every = n; }
+    ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
+    add_opt(common_arg(
+        {"--opt-state"}, "FNAME",
+        "optimizer-state file written by --save-every (default: <output>.opt.gguf)",
+        [](common_params & params, const std::string & value) { params.opt_state_file = value; }
+    ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
+    add_opt(common_arg(
+        {"--resume"}, "FNAME",
+        "resume training from an optimizer-state file written by --save-every: trainable tensors, AdamW moments, step, epoch and data position",
+        [](common_params & params, const std::string & value) { params.opt_resume = value; }
+    ).set_examples({ LLAMA_EXAMPLE_FINETUNE }));
+    add_opt(common_arg(
         {"--lora-rank"}, "N",
         "train a new LoRA adapter of rank N instead of the full model; -o sets the adapter file (default: off)",
         [](common_params & params, int value) { params.lora_train_rank = value; }

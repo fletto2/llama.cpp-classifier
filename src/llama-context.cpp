@@ -4647,6 +4647,11 @@ void llama_context::opt_epoch_iter(
     }
 }
 
+bool llama_context::opt_state_load(const char * fname) {
+    GGML_ASSERT(opt_ctx && "llama_opt_init first");
+    return ggml_opt_state_load(opt_ctx, fname);
+}
+
 void llama_context::opt_epoch(
         ggml_opt_dataset_t        dataset,
         ggml_opt_result_t         result_train,
@@ -4668,7 +4673,8 @@ void llama_context::opt_epoch(
     std::vector<llama_token>        tokens(n_ctx);
     std::vector<llama_token> labels_sparse(n_ctx);
 
-    int64_t idata = 0;
+    int64_t idata = std::min(std::max<int64_t>(opt_idata_start, 0), idata_split);  // wllm: resume position
+    opt_idata_start = 0;
 
     int64_t t_loop_start = ggml_time_us();
     int64_t ndata_in_loop = idata_split*ubatch_per_ctx;
@@ -5486,6 +5492,14 @@ bool llama_opt_param_filter_lora(const struct ggml_tensor * tensor, void * userd
 
 void llama_opt_init(struct llama_context * ctx, struct llama_model * model, struct llama_opt_params lopt_params) {
     ctx->opt_init(model, lopt_params);
+}
+
+bool llama_opt_state_load(struct llama_context * ctx, const char * fname) {
+    return ctx->opt_state_load(fname);
+}
+
+void llama_opt_set_start(struct llama_context * ctx, int64_t idata) {
+    ctx->opt_set_start(idata);
 }
 
 void llama_opt_epoch(

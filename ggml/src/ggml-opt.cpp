@@ -4,13 +4,17 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "gguf.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cinttypes>
+#include <cstdio>
+#include <cstring>
 #include <map>
 #include <random>
+#include <string>
 #include <vector>
 
 struct ggml_opt_dataset {
@@ -69,6 +73,13 @@ struct ggml_opt_context {
     struct ggml_tensor *          opt_step_params = nullptr; // Stores output of get_opt_pars.
 
     enum ggml_opt_optimizer_type optimizer = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+
+    // optimizer-state checkpoint: a loaded file waiting for the moments to exist (ggml_opt_state_load)
+    struct gguf_context * state_gguf    = nullptr;
+    struct ggml_context * state_ctx     = nullptr;
+    bool                  state_pending = false;
+    struct state_param { int i; std::string name; ggml_tensor * t; };
+    std::vector<state_param> state_params;   // trainable tensors of the last backward graph (gf is freed after eval)
 };
 
 struct ggml_opt_result {
@@ -582,6 +593,8 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
 }
 
 void ggml_opt_free(ggml_opt_context_t opt_ctx) {
+    if (opt_ctx && opt_ctx->state_gguf) { gguf_free(opt_ctx->state_gguf); }
+    if (opt_ctx && opt_ctx->state_ctx)  { ggml_free(opt_ctx->state_ctx); }
     if (opt_ctx == nullptr) {
         return;
     }
@@ -722,6 +735,145 @@ void ggml_opt_prepare_alloc(
     opt_ctx->outputs     = outputs;
 }
 
+// ====== optimizer-state checkpoint ======
+
+// trainable nodes of the forward graph, in order, with a stable name each
+static std::vector<ggml_opt_context::state_param> ggml_opt_state_params(ggml_opt_context_t opt_ctx) {
+    std::vector<ggml_opt_context::state_param> out;
+    std::map<std::string, int> seen;
+    for (int i = 0; i < opt_ctx->gf->n_nodes; ++i) {
+        const ggml_tensor * node = opt_ctx->gf->nodes[i];
+        if (!(node->flags & GGML_TENSOR_FLAG_PARAM)) {
+            continue;
+        }
+        std::string name = node->name[0] ? node->name : "param";
+        const int k = seen[name]++;
+        if (k > 0) {
+            name += "#" + std::to_string(k);
+        }
+        out.push_back({ i, name, opt_ctx->gf->nodes[i] });
+    }
+    return out;
+}
+
+bool ggml_opt_state_save(ggml_opt_context_t opt_ctx, const char * fname, bool with_params,
+                         const char ** kv_keys, const int64_t * kv_vals, int n_kv) {
+    if (opt_ctx->state_params.empty() || !opt_ctx->buf_static) {
+        GGML_LOG_ERROR("%s: the optimizer graph has not been allocated yet\n", __func__);
+        return false;
+    }
+    if (opt_ctx->opt_i != 0) {
+        GGML_LOG_ERROR("%s: not at an optimizer-step boundary (%d of %d gradients accumulated)\n", __func__, opt_ctx->opt_i, opt_ctx->opt_period);
+        return false;
+    }
+    const auto & params = opt_ctx->state_params;
+    const bool momenta = !opt_ctx->grad_m.empty();
+
+    size_t n_t = 0;
+    for (const auto & p : params) { n_t += (momenta ? 2 : 0) + (with_params ? 1 : 0); (void) p; }
+    struct ggml_init_params ip = { ggml_tensor_overhead()*(n_t + 1), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.type", "optimizer_state");
+    gguf_set_val_str(g, "opt.optimizer", ggml_opt_optimizer_name(opt_ctx->optimizer));
+    gguf_set_val_i64(g, "opt.iter", opt_ctx->iter);
+    gguf_set_val_u32(g, "opt.n_params", (uint32_t) params.size());
+    gguf_set_val_bool(g, "opt.with_params", with_params);
+    for (int i = 0; i < n_kv; ++i) {
+        gguf_set_val_i64(g, (std::string("opt.kv.") + kv_keys[i]).c_str(), kv_vals[i]);
+    }
+    std::vector<std::vector<uint8_t>> bufs;
+    bufs.reserve(n_t);
+    auto add = [&](const std::string & name, const ggml_tensor * src) {
+        ggml_tensor * t = ggml_new_tensor(ctx, src->type, GGML_MAX_DIMS, src->ne);
+        ggml_set_name(t, name.c_str());
+        bufs.emplace_back(ggml_nbytes(src));
+        ggml_backend_tensor_get(src, bufs.back().data(), 0, ggml_nbytes(src));
+        t->data = bufs.back().data();
+        gguf_add_tensor(g, t);
+    };
+    for (const auto & [i, name, pt] : params) {
+        if (name.size() + 8 >= GGML_MAX_NAME) {
+            GGML_LOG_ERROR("%s: parameter name too long for the state file: %s\n", __func__, name.c_str());
+            gguf_free(g); ggml_free(ctx);
+            return false;
+        }
+        if (momenta) {
+            add("opt.m." + name, opt_ctx->grad_m[i]);
+            add("opt.v." + name, opt_ctx->grad_v[i]);
+        }
+        if (with_params) {
+            add("opt.p." + name, pt);
+        }
+    }
+    const std::string tmp = std::string(fname) + ".tmp";
+    const bool ok = gguf_write_to_file(g, tmp.c_str(), false) && std::rename(tmp.c_str(), fname) == 0;
+    gguf_free(g);
+    ggml_free(ctx);
+    if (!ok) {
+        GGML_LOG_ERROR("%s: failed to write %s\n", __func__, fname);
+    }
+    return ok;
+}
+
+bool ggml_opt_state_load(ggml_opt_context_t opt_ctx, const char * fname) {
+    if (opt_ctx->state_gguf) { gguf_free(opt_ctx->state_gguf); opt_ctx->state_gguf = nullptr; }
+    if (opt_ctx->state_ctx)  { ggml_free(opt_ctx->state_ctx);  opt_ctx->state_ctx  = nullptr; }
+    struct gguf_init_params gp = { /*no_alloc =*/ false, /*ctx =*/ &opt_ctx->state_ctx };
+    opt_ctx->state_gguf = gguf_init_from_file(fname, gp);
+    if (!opt_ctx->state_gguf) {
+        GGML_LOG_ERROR("%s: cannot read %s\n", __func__, fname);
+        return false;
+    }
+    opt_ctx->state_pending = true;
+    return true;
+}
+
+int64_t ggml_opt_state_get_i64(ggml_opt_context_t opt_ctx, const char * key, int64_t def) {
+    if (!opt_ctx->state_gguf) {
+        return def;
+    }
+    const int64_t id = gguf_find_key(opt_ctx->state_gguf, (std::string("opt.kv.") + key).c_str());
+    return id < 0 ? def : gguf_get_val_i64(opt_ctx->state_gguf, id);
+}
+
+int64_t ggml_opt_get_iter(ggml_opt_context_t opt_ctx) {
+    return opt_ctx->iter;
+}
+
+static void ggml_opt_state_apply(ggml_opt_context_t opt_ctx) {
+    opt_ctx->state_pending = false;
+    gguf_context * g = opt_ctx->state_gguf;
+    const auto params = ggml_opt_state_params(opt_ctx);
+    const int64_t kn = gguf_find_key(g, "opt.n_params");
+    GGML_ASSERT(kn >= 0 && gguf_get_val_u32(g, kn) == params.size() && "optimizer state: number of trainable tensors differs");
+    const int64_t ko = gguf_find_key(g, "opt.optimizer");
+    GGML_ASSERT(ko >= 0 && strcmp(gguf_get_val_str(g, ko), ggml_opt_optimizer_name(opt_ctx->optimizer)) == 0 && "optimizer state: other optimizer");
+    const bool momenta = !opt_ctx->grad_m.empty();
+    auto put = [&](const std::string & name, ggml_tensor * dst, bool required) {
+        ggml_tensor * src = ggml_get_tensor(opt_ctx->state_ctx, name.c_str());
+        if (!src) {
+            GGML_ASSERT(!required && "optimizer state: tensor missing");
+            return 0;
+        }
+        GGML_ASSERT(ggml_are_same_shape(src, dst) && src->type == dst->type && "optimizer state: tensor shape or type differs");
+        ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(dst));
+        return 1;
+    };
+    int n_m = 0, n_p = 0;
+    for (const auto & [i, name, pt] : params) {
+        if (momenta) {
+            n_m += put("opt.m." + name, opt_ctx->grad_m[i], true);
+            put("opt.v." + name, opt_ctx->grad_v[i], true);
+        }
+        n_p += put("opt.p." + name, pt, false);
+    }
+    opt_ctx->iter = gguf_get_val_i64(g, gguf_find_key(g, "opt.iter"));
+    opt_ctx->opt_i = 0;
+    GGML_LOG_INFO("%s: optimizer state loaded: step %" PRId64 ", %d moment pairs, %d parameter tensors\n",
+                  __func__, opt_ctx->iter, n_m, n_p);
+}
+
 void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
     GGML_ASSERT(!opt_ctx->eval_ready);
     // dynamic graphs: gb_grad of the previous period was freed with its compute context; their
@@ -764,6 +916,13 @@ void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
         } break;
     }
     GGML_ASSERT(graph);
+
+    if (backward) {
+        opt_ctx->state_params = ggml_opt_state_params(opt_ctx);
+    }
+    if (backward && opt_ctx->state_pending && opt_ctx->buf_static) {
+        ggml_opt_state_apply(opt_ctx);
+    }
 
     if (opt_ctx->allocated_graph == graph) {
         opt_ctx->eval_ready = true;
