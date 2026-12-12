@@ -449,6 +449,130 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q3_K_kepler(
     }
 }
 
+// Shared-memory staged variant (sm_60+): the warp first copies each of its R rows' next 8 superblocks (880 bytes, one
+// 16-byte-aligned chunk when ne0 % 2048 == 0 and the data is 16-aligned) into shared memory with coalesced 16-byte
+// loads, then reads the fields from there. The direct kernel's scattered 2-byte-aligned global loads are LSU-bound on
+// the P100; staged is bit-identical and 9-22% faster per matvec there (research/p100_q3k_mmv.cu in the wllm repo).
+// R <= 4: R = 8 would need 57 KB of static shared memory.
+#define KEPLER_Q3K_SROW 224   // words per staged row chunk: 220 used, + slack for the 16-byte read at the last scales
+
+static __device__ __forceinline__ void kepler_smem_load16(const uint32_t * s, const int o, uint32_t v[4]) {
+    const uint32_t * p = s + (o >> 2);
+    const bool odd = o & 2;
+    uint32_t w[5];
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        w[i] = p[i];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = odd ? __byte_perm(w[j], w[j + 1], 0x5432) : w[j];
+    }
+}
+
+template <int R>
+static __global__ void __launch_bounds__(256) mul_mat_vec_q3_K_kepler_staged(
+        const char * __restrict__ vx, const float * __restrict__ x, float * __restrict__ y,
+        const int nrows, const int nunits, const int64_t row_stride) {
+    __shared__ uint32_t sm[8][R][KEPLER_Q3K_SROW];
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int row0 = (blockIdx.x * (blockDim.x / WARP_SIZE) + warp) * R;
+    if (row0 >= nrows) {
+        return;
+    }
+
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    for (int u0 = 0; u0 < nunits; u0 += WARP_SIZE) {    // nunits % 32 == 0
+        const int u = u0 + lane;
+        const int b = u >> 2;
+        const int n = (u >> 1) & 1;
+        const int h = u & 1;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r < nrows) {
+                const uint4 * src = reinterpret_cast<const uint4 *>(vx + (row0 + r) * row_stride + (int64_t) (u0 >> 2) * 110);
+                uint4 * dst = reinterpret_cast<uint4 *>(sm[warp][r]);
+                dst[lane] = __ldg(src + lane);
+                if (lane < 23) {
+                    dst[32 + lane] = __ldg(src + 32 + lane);
+                }
+            }
+        }
+        float4 xv[4][4];
+        float  xs[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float4 * xk = reinterpret_cast<const float4 *>(x + (int64_t) b * QK_K + n * 128 + 32 * k + 16 * h);
+            xs[k] = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                xv[k][j] = __ldg(xk + j);
+                xs[k] += (xv[k][j].x + xv[k][j].y) + (xv[k][j].z + xv[k][j].w);
+            }
+        }
+        __syncwarp();
+        const int o = (lane >> 2) * 110;   // this lane's superblock inside the staged chunk
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r >= nrows) {
+                break;
+            }
+            const uint32_t * sr = sm[warp][r];
+            uint32_t hm[4], qs[4], sv[4];
+            kepler_smem_load16(sr, o + 16 * h, hm);
+            kepler_smem_load16(sr, o + 32 + 32 * n + 16 * h, qs);
+            kepler_smem_load16(sr, o + 96, sv);
+            const uint32_t a0 = sv[0], a1 = sv[1], tmp = sv[2];
+            const float d = __half2float(__ushort_as_half((unsigned short) (sv[3] & 0xFFFF)));
+            uint32_t wA, wB;
+            if (n == 0) {
+                wA = (a0 & 0x0f0f0f0f) | (((tmp >> 0) & 0x03030303) << 4);
+                wB = (a1 & 0x0f0f0f0f) | (((tmp >> 2) & 0x03030303) << 4);
+            } else {
+                wA = ((a0 >> 4) & 0x0f0f0f0f) | (((tmp >> 4) & 0x03030303) << 4);
+                wB = ((a1 >> 4) & 0x0f0f0f0f) | (((tmp >> 6) & 0x03030303) << 4);
+            }
+            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const uint32_t qb = (qs[w] >> (8 * t)) & 0xFF;
+                    const uint32_t hb = ((hm[w] >> (8 * t)) & 0xFF) >> (4 * n);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float xj = t == 0 ? xv[j][w].x : t == 1 ? xv[j][w].y : t == 2 ? xv[j][w].z : xv[j][w].w;
+                        s[j] = fmaf(kepler_u2f_bits(((qb >> (2 * j)) & 3) | (((hb >> j) & 1) << 2)), xj, s[j]);
+                    }
+                }
+            }
+            float tsum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t wsel = j < 2 ? wA : wB;
+                const int sc = (int) ((wsel >> (8 * (2 * (j & 1) + h))) & 0xFF) - 32;
+                tsum = fmaf((float) sc, s[j] - 4.0f * xs[j], tsum);
+            }
+            acc[r] = fmaf(d, tsum, acc[r]);
+        }
+        __syncwarp();
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float v = warp_reduce_sum(acc[r]);
+        if (lane == 0 && row0 + r < nrows) {
+            y[row0 + r] = v;
+        }
+    }
+}
+
 bool ggml_cuda_should_use_mmv_kepler(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
     static const bool disabled = getenv("GGML_CUDA_NO_KEPLER_MMV") != nullptr;
     if (disabled || GGML_CUDA_CC_IS_AMD(cc) || GGML_CUDA_CC_IS_MTHREADS(cc) || cc >= GGML_CUDA_CC_DP4A) {
@@ -481,7 +605,16 @@ void ggml_cuda_mul_mat_vec_kepler(ggml_backend_cuda_context & ctx, const ggml_te
     // more rows per warp when x is too large for the read-only cache (measured on a K80 die, P0)
     if (src0->type == GGML_TYPE_Q3_K) {
         const int nunits = src0->ne[0] / 64;
-        if (src0->ne[0] >= 8192) {
+        // staged variant on sm_60+ (GGML_CUDA_NO_KEPLER_Q3K_STAGED: off, for A/B). Rows per warp from the P100 harness:
+        // 2 for long rows or 1024 < nrows < 4096, else 4.
+        static const bool no_staged = getenv("GGML_CUDA_NO_KEPLER_Q3K_STAGED") != nullptr;
+        const bool staged = !no_staged && ggml_cuda_info().devices[ctx.device].cc >= 600 &&
+                            src0->ne[0] % 2048 == 0 && stride % 16 == 0 && (uintptr_t) vx % 16 == 0;
+        if (staged && (src0->ne[0] >= 4096 || (nrows > 1024 && nrows < 4096))) {
+            mul_mat_vec_q3_K_kepler_staged<2><<<(nrows + 15) / 16, block, 0, stream>>>(vx, x, y, nrows, nunits, stride);
+        } else if (staged) {
+            mul_mat_vec_q3_K_kepler_staged<4><<<(nrows + 31) / 32, block, 0, stream>>>(vx, x, y, nrows, nunits, stride);
+        } else if (src0->ne[0] >= 8192) {
             mul_mat_vec_q3_K_kepler<8><<<(nrows + 63) / 64, block, 0, stream>>>(vx, x, y, nrows, nunits, stride);
         } else {
             mul_mat_vec_q3_K_kepler<4><<<(nrows + 31) / 32, block, 0, stream>>>(vx, x, y, nrows, nunits, stride);
