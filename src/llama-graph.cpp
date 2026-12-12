@@ -4808,14 +4808,18 @@ void llm_graph_context::build_logits() const {
     // wllm row-subset head (llama_model::output_rows): t_logits holds K rows; scatter them into n_vocab rows, -inf
     // elsewhere, so samplers, the logits buffer and backend sampling see the usual [n_vocab, n_outputs] tensor
     if (res->t_logits != nullptr && model.output_rows != nullptr && res->t_logits->ne[0] == model.output_rows->ne[0]) {
-        ggml_tensor * sub  = res->t_logits;                                         // [K, n_out]
+        // same form as the Qwen MTP d2t remap: view the logits as [1, n_vocab, n_out] and set rows along dim 1, so
+        // no transposes or copies are needed
+        ggml_tensor * sub   = res->t_logits;                                        // [K, n_out]
+        const int64_t k     = sub->ne[0];
         const int64_t n_out = sub->ne[1];
-        ggml_tensor * full = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_out, model.vocab.n_tokens());
-        full = ggml_fill(ctx0, full, -INFINITY);                                    // [n_out, n_vocab]
-        ggml_tensor * subt = ggml_cont(ctx0, ggml_transpose(ctx0, sub));           // [n_out, K]
-        full = ggml_set_rows(ctx0, full, subt, model.output_rows);                  // rows = token ids
-        res->t_logits = ggml_cont(ctx0, ggml_transpose(ctx0, full));                // [n_vocab, n_out]
-        ggml_set_name(res->t_logits, "result_output");
+        const int64_t n_voc = (int64_t) model.vocab.n_tokens();
+        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_voc, n_out), -INFINITY);
+        full = ggml_set_rows(ctx0, full,
+                ggml_reshape_3d(ctx0, sub,               1, k, n_out),
+                ggml_reshape_3d(ctx0, model.output_rows, k, 1, 1));
+        res->t_logits = ggml_reshape_2d(ctx0, full, n_voc, n_out);                  // [n_vocab, n_out]
+        ggml_set_name(res->t_logits, "result_output_rows");
     }
 
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
