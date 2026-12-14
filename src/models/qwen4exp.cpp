@@ -148,6 +148,15 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
             hparams.ple_head_offsets[h]     = (uint32_t) head_offsets[h];
             hparams.ple_head_vocab_sizes[h] = (uint32_t) head_vocab_sizes[h];
         }
+
+        // optional domain cut: a sorted list of the kept original rows plus a per-(head, last token) fallback block
+        ml.get_key(LLM_KV_PLE_CUT_FALLBACK_VOCAB, ple_cut_fallback_vocab, false);
+        if (ple_cut_fallback_vocab > 0) {
+            ml.get_arr(LLM_KV_PLE_CUT_ROWS, ple_cut_rows);
+            if (!std::is_sorted(ple_cut_rows.begin(), ple_cut_rows.end())) {
+                throw std::runtime_error("PLE cut rows must be sorted");
+            }
+        }
     }
 
     // linear attention everywhere except every full_attention_interval-th layer
@@ -204,6 +213,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         int64_t ple_rows = 0;
         for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
             ple_rows = std::max(ple_rows, (int64_t) hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h]);
+        }
+        if (ple_cut_fallback_vocab > 0) {   // a cut table: kept rows, then one fallback block per head
+            ple_rows = (int64_t) ple_cut_rows.size() + (int64_t) hparams.ple_n_heads * ple_cut_fallback_vocab;
         }
 
         // the converter pads the table; a model synthesised from metadata has no tensor to ask
@@ -1441,6 +1453,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_prev   = n_gram - 1;
 
     std::vector<int32_t> idx(n_heads * n_tokens);
+    const auto &   cut_rows = model.ple_cut_rows;
+    const uint32_t cut_v = model.ple_cut_fallback_vocab;
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -1474,8 +1488,17 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             const int64_t base = (n - 2) * per_gram;
             for (int64_t g = 0; g < per_gram; ++g) {
                 const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+                const uint32_t row = (uint32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+                if (cut_v == 0) {
+                    idx[i * n_heads + h_i] = (int32_t) row;
+                } else {
+                    // kept row -> its position in the cut table; otherwise the fallback for (head, last token)
+                    const auto it = std::lower_bound(cut_rows.begin(), cut_rows.end(), row);
+                    const uint32_t t = (uint32_t) ctx[0] < cut_v ? (uint32_t) ctx[0] : (uint32_t) eos;
+                    idx[i * n_heads + h_i] = (it != cut_rows.end() && *it == row)
+                        ? (int32_t) (it - cut_rows.begin())
+                        : (int32_t) (cut_rows.size() + (size_t) h_i * cut_v + t);
+                }
             }
         }
     }

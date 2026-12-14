@@ -396,6 +396,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_PLE_HEAD_VOCAB_SIZES,                   "%s.ple.head_vocab_sizes"                   },
     { LLM_KV_PLE_EOS_TOKEN_ID,                       "%s.ple.eos_token_id"                       },
     { LLM_KV_PLE_IMAGE_TOKEN_ID,                     "%s.ple.image_token_id"                     },
+    { LLM_KV_PLE_CUT_ROWS,                           "%s.ple.cut_rows"                           },
+    { LLM_KV_PLE_CUT_FALLBACK_VOCAB,                 "%s.ple.cut_fallback_vocab"                 },
 
     { LLM_KV_HASH_LAYER_COUNT,                       "%s.hash_layer_count"                       },
 

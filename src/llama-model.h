@@ -931,6 +931,10 @@ struct llama_model {
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
     struct ggml_tensor * per_layer_tok_embd_s = nullptr; // optional scalar scale of an FP8 table
     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
+    // a domain-cut PLE table (qwen4exp): the original row ids kept, sorted; table row i holds kept row ple_cut_rows[i],
+    // and rows K + h*V + t hold head h's fallback for a lookup whose last token is t (V = ple_cut_fallback_vocab)
+    std::vector<uint32_t> ple_cut_rows;
+    uint32_t ple_cut_fallback_vocab           = 0;
 
     // limite value embeddings
     struct ggml_tensor * value_embd = nullptr;
