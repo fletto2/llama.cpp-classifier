@@ -197,7 +197,7 @@ constexpr int ggml_cuda_highest_compiled_arch(const int arch) {
     return ggml_cuda_highest_compiled_arch_impl(arch, 0, __CUDA_ARCH_LIST__);
 }
 #else
-static int ggml_cuda_highest_compiled_arch(const int arch) {
+static constexpr int ggml_cuda_highest_compiled_arch(const int arch) {
     return arch;
 }
 #endif // __CUDA_ARCH_LIST__
@@ -402,7 +402,7 @@ static bool cp_async_available(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
 }
 
-static bool blackwell_mma_available(const int cc) {
+static constexpr bool blackwell_mma_available(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_BLACKWELL &&
            ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_RUBIN;
 }
@@ -839,6 +839,33 @@ static __device__ __forceinline__ uint32_t __hgt2_mask(const half2 a, const half
 }
 #endif // (defined(CUDART_VERSION) && CUDART_VERSION < CUDART_HMASK) || defined(GGML_USE_HIP) || (defined(MUSART_VERSION) && MUSART_VERSION < MUSART_HMASK)
 
+// PTQ1_0 packs trits base-3, five per byte, so element order is not positional. It
+// follows the CPU codec exactly: a 16-byte chunk of qs, then an 8-byte chunk, then qh
+// at four trits per byte. Trits come out by the base-3 remainder recurrence
+// t = (v*3)>>8 with v = (v*3)&0xFF, two integer ops per step and no table.
+static __device__ __forceinline__ int ptq1_0_trit(const block_ptq1_0 * x, const int e) {
+    uint8_t b;
+    int n;
+    if (e < 80) {                       // qs[0..15], chunk of 16
+        b = x->qs[e & 15];              n = e >> 4;
+    } else if (e < 120) {               // qs[16..23], chunk of 8
+        const int t = e - 80;
+        b = x->qs[16 + (t & 7)];        n = t >> 3;
+    } else {                            // qh[0..1], four trits per byte
+        const int t = e - 120;
+        b = x->qh[t & 1];               n = t >> 1;
+    }
+
+    uint32_t v = b;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < n) {
+            v = (v * 3) & 0xFF;
+        }
+    }
+    return (int) ((v * 3) >> 8) - 1;
+}
+
 static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
 #if defined(GGML_USE_HIP)
 #if defined(CDNA) || defined(RDNA2) || defined(__gfx906__)
@@ -1206,305 +1233,6 @@ static __device__ __forceinline__ float get_alibi_slope(
     return powf(base, exph);
 }
 
-template <ggml_type type>
-struct ggml_cuda_type_traits;
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_F16> {
-    static constexpr int qk = 1;
-    static constexpr int qr = 1;
-    static constexpr int bs = sizeof(ggml_half);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q1_0> {
-    static constexpr int qk = QK1_0;
-    static constexpr int qr = QR1_0;
-    static constexpr int qi = QI1_0;
-    static constexpr int bs = sizeof(block_q1_0);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q2_0> {
-    static constexpr int qk = QK2_0;
-    static constexpr int qr = QR2_0;
-    static constexpr int qi = QI2_0;
-    static constexpr int bs = sizeof(block_q2_0);
-};
-
-// PTQ1_0 packs trits base-3, five per byte, so element order is not positional. It
-// follows the CPU codec exactly: a 16-byte chunk of qs, then an 8-byte chunk, then qh
-// at four trits per byte. Trits come out by the base-3 remainder recurrence
-// t = (v*3)>>8 with v = (v*3)&0xFF, two integer ops per step and no table.
-static __device__ __forceinline__ int ptq1_0_trit(const block_ptq1_0 * x, const int e) {
-    uint8_t b;
-    int n;
-    if (e < 80) {                       // qs[0..15], chunk of 16
-        b = x->qs[e & 15];              n = e >> 4;
-    } else if (e < 120) {               // qs[16..23], chunk of 8
-        const int t = e - 80;
-        b = x->qs[16 + (t & 7)];        n = t >> 3;
-    } else {                            // qh[0..1], four trits per byte
-        const int t = e - 120;
-        b = x->qh[t & 1];               n = t >> 1;
-    }
-
-    uint32_t v = b;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if (i < n) {
-            v = (v * 3) & 0xFF;
-        }
-    }
-    return (int) ((v * 3) >> 8) - 1;
-}
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_PTQ1_0> {
-    static constexpr int qk = QK_PTQ1_0;
-    static constexpr int qr = QR_PTQ1_0;
-    static constexpr int qi = QI_PTQ1_0;
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {
-    static constexpr int qk = QK4_0;
-    static constexpr int qr = QR4_0;
-    static constexpr int qi = QI4_0;
-    static constexpr int bs = sizeof(block_q4_0);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q4_1> {
-    static constexpr int qk = QK4_1;
-    static constexpr int qr = QR4_1;
-    static constexpr int qi = QI4_1;
-    static constexpr int bs = sizeof(block_q4_1);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q5_0> {
-    static constexpr int qk = QK5_0;
-    static constexpr int qr = QR5_0;
-    static constexpr int qi = QI5_0;
-    static constexpr int bs = sizeof(block_q5_0);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q5_1> {
-    static constexpr int qk = QK5_1;
-    static constexpr int qr = QR5_1;
-    static constexpr int qi = QI5_1;
-    static constexpr int bs = sizeof(block_q5_1);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q8_0> {
-    static constexpr int qk = QK8_0;
-    static constexpr int qr = QR8_0;
-    static constexpr int qi = QI8_0;
-    static constexpr int bs = sizeof(block_q8_0);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_MXFP4> {
-    static constexpr int qk = QK_MXFP4;
-    static constexpr int qr = QR_MXFP4;
-    static constexpr int qi = QI_MXFP4;
-    static constexpr int bs = sizeof(block_mxfp4);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_NVFP4> {
-    static constexpr int qk = QK_NVFP4;
-    static constexpr int qr = QR_NVFP4;
-    static constexpr int qi = QI_NVFP4;
-    static constexpr int bs = sizeof(block_nvfp4);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q2_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR2_K;
-    static constexpr int qi = QI2_K;
-    static constexpr int bs = sizeof(block_q2_K);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q3_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR3_K;
-    static constexpr int qi = QI3_K;
-    static constexpr int bs = sizeof(block_q3_K);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q4_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR4_K;
-    static constexpr int qi = QI4_K;
-    static constexpr int bs = sizeof(block_q4_K);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q5_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR5_K;
-    static constexpr int qi = QI5_K;
-    static constexpr int bs = sizeof(block_q5_K);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_Q6_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR6_K;
-    static constexpr int qi = QI6_K;
-    static constexpr int bs = sizeof(block_q6_K);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ2_XXS> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR2_XXS;
-    static constexpr int qi = QI2_XXS;
-    static constexpr int bs = sizeof(block_iq2_xxs);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ2_XS> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR2_XS;
-    static constexpr int qi = QI2_XS;
-    static constexpr int bs = sizeof(block_iq2_xs);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ2_S> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR2_S;
-    static constexpr int qi = QI2_S;
-    static constexpr int bs = sizeof(block_iq2_s);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ3_XXS> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR3_XXS;
-    static constexpr int qi = QI3_XXS;
-    static constexpr int bs = sizeof(block_iq3_xxs);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ1_S> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR1_S;
-    static constexpr int qi = QI1_S;
-    static constexpr int bs = sizeof(block_iq1_s);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ1_M> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR1_M;
-    static constexpr int qi = QI1_M;
-    static constexpr int bs = sizeof(block_iq1_m);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ4_NL> {
-    static constexpr int qk = QK4_NL;
-    static constexpr int qr = QR4_NL;
-    static constexpr int qi = QI4_NL;
-    static constexpr int bs = sizeof(block_iq4_nl);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR4_XS;
-    static constexpr int qi = QI4_XS;
-    static constexpr int bs = sizeof(block_iq4_xs);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR3_S;
-    static constexpr int qi = QI3_S;
-    static constexpr int bs = sizeof(block_iq3_s);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ3_K> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR4_XS;
-    static constexpr int qi = QI4_XS;
-    static constexpr int bs = sizeof(block_iq3_k);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_IQ3_KS> {
-    static constexpr int qk = QK_K;
-    static constexpr int qr = QR4_XS;
-    static constexpr int qi = QI4_XS;
-    static constexpr int bs = sizeof(block_iq3_ks);
-};
-
-// Trellis types (TQ2_T, TQK6, TQK7, TQP5/6/7): 128 weights per block, 32 ints of 4 weights
-// (32 TQ/TQK steps of 4 weights, 64 TQP steps of 2). qi counts those ints (each pairs with one
-// int of q8_1 values); see tq.cuh.
-#define QR_TQ 4
-#define QI_TQ (QK_TQK/QR_TQ)
-static_assert(QK_TQ2_T == QK_TQK, "trellis block sizes differ");
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_TQ2_T> {
-    static constexpr int qk = QK_TQ2_T;
-    static constexpr int qr = QR_TQ;
-    static constexpr int qi = QI_TQ;
-    static constexpr int bs = sizeof(block_tq2_t);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_TQK6> {
-    static constexpr int qk = QK_TQK;
-    static constexpr int qr = QR_TQ;
-    static constexpr int qi = QI_TQ;
-    static constexpr int bs = sizeof(block_tqk6);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_TQK7> {
-    static constexpr int qk = QK_TQK;
-    static constexpr int qr = QR_TQ;
-    static constexpr int qi = QI_TQ;
-    static constexpr int bs = sizeof(block_tqk7);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_TQP5> {
-    static constexpr int qk = QK_TQP;
-    static constexpr int qr = QR_TQ;
-    static constexpr int qi = QI_TQ;
-    static constexpr int bs = sizeof(block_tqp5);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_TQP6> {
-    static constexpr int qk = QK_TQP;
-    static constexpr int qr = QR_TQ;
-    static constexpr int qi = QI_TQ;
-    static constexpr int bs = sizeof(block_tqp6);
-};
-
-template<>
-struct ggml_cuda_type_traits<GGML_TYPE_TQP7> {
-    static constexpr int qk = QK_TQP;
-    static constexpr int qr = QR_TQ;
-    static constexpr int qi = QI_TQ;
-    static constexpr int bs = sizeof(block_tqp7);
-};
-
 //////////////////////
 
 struct ggml_cuda_device_info {
@@ -1763,33 +1491,6 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
-};
-
-struct ggml_cuda_mm_fusion_args_host {
-    const ggml_tensor * x_bias = nullptr;
-    const ggml_tensor * gate = nullptr;
-    const ggml_tensor * gate_bias = nullptr;
-    const ggml_tensor * x_scale = nullptr;
-    const ggml_tensor * gate_scale = nullptr;
-    ggml_glu_op glu_op;
-    float glu_limit = 0.0f;
-    ggml_prec prec_src1 = GGML_PREC_UNDEFINED; // src1 precision requested by the fused MUL_MATs (MMQ)
-    const ggml_tensor * shared_up = nullptr;
-    const ggml_tensor * shared_gate = nullptr;
-    ggml_tensor * shared_dst = nullptr;
-};
-struct ggml_cuda_mm_fusion_args_device {
-    const void * x_bias = nullptr;
-    const void * gate = nullptr;
-    const void * gate_bias = nullptr;
-    const void * x_scale = nullptr;
-    const void * gate_scale = nullptr;
-    ggml_glu_op glu_op;
-    float glu_limit = 0.0f;
-    const void * shared_up = nullptr;
-    const void * shared_gate = nullptr;
-    void * shared_dst = nullptr; // of the type of dst
-    uint32_t shared_stride_col_dst = 0;
 };
 
 struct ggml_cuda_kernel_launch_params {
