@@ -282,6 +282,41 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
     return sum;
 }
 
+// NVFP4 K: blocks of 64 values in 4 sub-blocks of 16 with a UE4M3 scale each; byte j of a sub-block
+// holds the values j (low nibble) and j + 8 (high nibble). Each int of Q_q8 covers 4 consecutive values,
+// which are either all low or all high nibbles of 4 consecutive bytes.
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_nvfp4(
+    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
+
+    const block_nvfp4 * K_nvfp4 = (const block_nvfp4 *) K_c;
+    GGML_UNUSED(Q_v);
+
+    float sum = 0.0f;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+
+        const int e  = 4*k_KQ;                                // first of the 4 values
+        const int ib = e / QK_NVFP4;
+        const int is = (e % QK_NVFP4) / QK_NVFP4_SUB;
+        const int w  = e % QK_NVFP4_SUB;                      // 0, 4, 8 or 12
+
+        int v;
+        ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_nvfp4[ib].qs + is*(QK_NVFP4_SUB/2) + w % (QK_NVFP4_SUB/2));
+        const int2 vv = get_int_from_table_16(v, kvalues_mxfp4);
+        const int  vk = w < QK_NVFP4_SUB/2 ? vv.x : vv.y;
+
+        const int sumi = ggml_cuda_dp4a(vk, Q_q8[k_KQ_0/nthreads], 0);
+
+        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
+        sum += ggml_cuda_ue4m3_to_fp32(K_nvfp4[ib].d[is]) * Q_ds.x * sumi;
+    }
+
+    return sum;
+}
+
 template <typename Tds, int ni>
 static __device__ __forceinline__ void quantize_q8_1_to_shared(
     const float * GGML_CUDA_RESTRICT x, const float scale, int * GGML_CUDA_RESTRICT yq32, void * GGML_CUDA_RESTRICT yds) {
@@ -513,6 +548,33 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * GGML_CUDA_
     }
 }
 
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_nvfp4(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    static_assert(ne == 2 || ne == 4, "bad ne");
+    const block_nvfp4 * x = (const block_nvfp4 *) vx;
+
+    const int64_t ib = i0 / QK_NVFP4;
+    const int     is = (i0 % QK_NVFP4) / QK_NVFP4_SUB;
+    const int     w  = i0 % QK_NVFP4_SUB; // ne values never cross the low/high nibble boundary at 8
+
+    uint8_t q[ne];
+    ggml_cuda_memcpy_1<ne>(q, x[ib].qs + is*(QK_NVFP4_SUB/2) + w % (QK_NVFP4_SUB/2));
+    const int shift = w < QK_NVFP4_SUB/2 ? 0 : 4;
+    const float d = ggml_cuda_ue4m3_to_fp32(x[ib].d[is]);
+
+#pragma unroll
+    for (int l = 0; l < ne; ++l) {
+        const float val = d * kvalues_mxfp4[(q[l] >> shift) & 0x0F];
+        if constexpr (std::is_same_v<T, half>) {
+            ((half *) dst)[l] = __float2half(val);
+        } else if constexpr (std::is_same_v<T, float>) {
+            ((float *) dst)[l] = val;
+        } else {
+            static_assert(std::is_same_v<T, void>, "bad type");
+        }
+    }
+}
+
 template <ggml_type type_K, int D, int nthreads>
 constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     if constexpr (type_K == GGML_TYPE_F16) {
@@ -531,6 +593,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_NVFP4) {
+        return vec_dot_fattn_vec_KQ_nvfp4<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -555,6 +619,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_NVFP4) {
+        return dequantize_V_nvfp4<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;
