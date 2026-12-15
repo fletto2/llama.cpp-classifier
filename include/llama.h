@@ -168,6 +168,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_TQP7      = 149, // except 1d tensors (pair trellis K=7, group 128, 3.625 bpw)
         LLAMA_FTYPE_MOSTLY_IQ3_K     = 150, // except 1d tensors (ik_llama.cpp / Avalon IQ3_K, 3.44 bpw)
         LLAMA_FTYPE_MOSTLY_IQ3_KS    = 151, // except 1d tensors (Avalon IQ3_KS, 3.25 bpw)
+        LLAMA_FTYPE_MOSTLY_GAUSS8D   = 152, // except 1d tensors (Gauss8D-AbsVQ .g8d v1 layout, group 64, 2.5 bpw)
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

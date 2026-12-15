@@ -478,6 +478,7 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_IQ4_XS: return GGML_TYPE_IQ4_NL;
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_GAUSS8D:
         case GGML_TYPE_TQ2_T:
         case GGML_TYPE_TQK6:
         case GGML_TYPE_TQK7:
@@ -3190,6 +3191,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_TQP5:  return GGML_TYPE_TQP5;
         case LLAMA_FTYPE_MOSTLY_TQP6:  return GGML_TYPE_TQP6;
         case LLAMA_FTYPE_MOSTLY_TQP7:  return GGML_TYPE_TQP7;
+        case LLAMA_FTYPE_MOSTLY_GAUSS8D: return GGML_TYPE_GAUSS8D;
 
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: return GGML_TYPE_MXFP4;
         case LLAMA_FTYPE_MOSTLY_NVFP4:     return GGML_TYPE_NVFP4;
