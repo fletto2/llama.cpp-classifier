@@ -99,6 +99,22 @@ def main() -> int:
                   f"F16 mismatches {n_f16}, numpy spec decoder mismatches {n_npy}: {'OK' if ok else 'FAIL'}")
             failures += not ok
 
+            # convert_g8d_to_gguf.py (raw mode) stores the same blocks and the codebook
+            if ci == 0:
+                import subprocess
+                import gguf
+                out = os.path.join(td, "case0.gguf")
+                conv = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "convert_g8d_to_gguf.py")
+                subprocess.run([sys.executable, "-I", conv, path, "--outfile", out], check=True, capture_output=True)
+                rd = gguf.GGUFReader(out)
+                tw = next(x for x in rd.tensors if x.name == "w")
+                kv = np.asarray(rd.fields["gauss8d.codebook_bank"].contents(), dtype=np.float32)
+                ok = (tw.tensor_type == gguf.GGMLQuantizationType.GAUSS8D and
+                      np.array_equal(np.asarray(tw.data).reshape(-1), blocks.reshape(-1)) and
+                      np.array_equal(kv.view(np.uint32), cbank.reshape(-1).view(np.uint32)))
+                print(f"case {ci}: convert_g8d_to_gguf.py raw: GAUSS8D blocks and codebook bank equal: {'OK' if ok else 'FAIL'}")
+                failures += not ok
+
             # a non-zero codebook slot decodes from that slot
             bank = np.zeros((2, 256, 8), dtype=np.float32)
             bank[1] = cbank

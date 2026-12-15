@@ -3209,6 +3209,13 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // Gauss8D error highway on a block output h [n_embd, T]; e is the [bus, T] state carried between layers
+        // (nullptr before the first). Returns h unchanged when the layer has no highway or it is disabled.
+        ggml_tensor * build_g8d_hwy(
+                    ggml_tensor *  h,
+                    ggml_tensor *& e,
+                            int    il);
+
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
