@@ -17,6 +17,13 @@
 // downstream (dequant, mmvq dot, MMQ tile load) works on those.
 
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "tq-lut-i8.cuh"
 
 #define TQ_LUT_POINTS   2048
