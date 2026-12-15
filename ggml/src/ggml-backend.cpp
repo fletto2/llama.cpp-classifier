@@ -1046,6 +1046,10 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
 
 bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
     GGML_ASSERT(device);
+    // the LSE output of flash attention (ggml_flash_attn_ext_lse) has only a CPU implementation so far
+    if (ggml_flash_attn_ext_has_lse(op) && ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
     return device->iface.supports_op(device, op);
 }
 
