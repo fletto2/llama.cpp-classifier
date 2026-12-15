@@ -636,6 +636,15 @@ struct llama_layer {
     struct ggml_tensor * hc_attn_up     = nullptr;
     struct ggml_tensor * hc_attn_inject = nullptr;
     struct ggml_tensor * hc_ffn_norm    = nullptr;
+
+    // Gauss8D error highway (optional, see llama_model_qwen4exp::graph::build_g8d_hwy)
+    struct ggml_tensor * g8d_hwy_t     = nullptr; // [n_embd]
+    struct ggml_tensor * g8d_hwy_alpha = nullptr; // [bus]
+    struct ggml_tensor * g8d_hwy_v     = nullptr; // {n_embd, bus}: e = silu(V^T h)
+    struct ggml_tensor * g8d_hwy_u     = nullptr; // {bus, n_embd}
+    struct ggml_tensor * g8d_hwy_q     = nullptr; // {bus, bus}
+    struct ggml_tensor * g8d_hwy_w_t   = nullptr; // {bus, n_groups}
+    struct ggml_tensor * g8d_hwy_b_t   = nullptr; // [n_groups]
     struct ggml_tensor * hc_ffn_down    = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;
     struct ggml_tensor * hc_ffn_inject  = nullptr;
@@ -804,6 +813,8 @@ struct llama_hadamard {
     // names and sign data come from the GGUF metadata in load_hparams, the transforms are made in load_tensors
     std::unordered_map<std::string, uint32_t> weight_blocks;
     std::unordered_map<std::string, uint32_t> inverse_blocks;
+    // fork extension (GAUSS8D had_out): weights stored as H*W, the rotation goes on the matmul output (rows)
+    std::unordered_map<std::string, uint32_t> output_blocks;
 
     std::map<uint32_t, std::vector<int32_t>> sign_data;
 
@@ -812,6 +823,7 @@ struct llama_hadamard {
 
     llama_hadamard_rotations rot; // folded weight -> activation transform
     llama_hadamard_rotations inv; // latent lookup table -> inverse transform
+    llama_hadamard_rotations out; // output-rotated weight -> transform of the matmul result
 };
 
 struct llama_rope_params {

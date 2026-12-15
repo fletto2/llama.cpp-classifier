@@ -541,6 +541,7 @@ enum llm_kv {
     LLM_KV_PRISM_HADAMARD_SIGN_VALUES,
     LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES,
     LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES,
+    LLM_KV_PRISM_HADAMARD_OUTPUT_WEIGHT_NAMES,
     LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,
 
     // deprecated:
@@ -807,6 +808,13 @@ enum llm_tensor {
     LLM_TENSOR_HC_ATTN_UP,     // qwen4exp
     LLM_TENSOR_HC_ATTN_INJECT, // qwen4exp
     LLM_TENSOR_HC_FFN_NORM,    // qwen4exp
+    LLM_TENSOR_G8D_HWY_T,      // Gauss8D error highway (.g8d err_hwy_1h sidecar)
+    LLM_TENSOR_G8D_HWY_ALPHA,
+    LLM_TENSOR_G8D_HWY_V,
+    LLM_TENSOR_G8D_HWY_U,
+    LLM_TENSOR_G8D_HWY_Q,      // g8d-v1.1 "twisted" extras
+    LLM_TENSOR_G8D_HWY_W_T,
+    LLM_TENSOR_G8D_HWY_B_T,
     LLM_TENSOR_HC_FFN_DOWN,    // qwen4exp
     LLM_TENSOR_HC_FFN_UP,      // qwen4exp
     LLM_TENSOR_HC_FFN_INJECT,  // qwen4exp

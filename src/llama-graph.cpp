@@ -1901,6 +1901,19 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     return x;
 }
 
+ggml_tensor * llm_graph_context::build_hadamard_output(
+          ggml_tensor * w,
+          ggml_tensor * res) const {
+    if (!hdmd || hdmd->out.empty()) {
+        return res;
+    }
+    const auto it = hdmd->out.find(w);
+    if (it == hdmd->out.end()) {
+        return res;
+    }
+    return llama_mul_mat_hadamard(ctx0, res, it->second.rot);
+}
+
 static ggml_tensor * build_rope_impl(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * pos, const llama_hparams & hparams, const llama_rope_params & rp) {
     if (rp.n_rot == 0) {
         return cur;
@@ -1962,6 +1975,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     prec_policy.apply(res, w);
+    res = build_hadamard_output(w, res);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -2052,6 +2066,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     if (slots != nullptr && cached) {
         moe_cache->set_matmul_backend(*this, res, w);
     }
+    res = build_hadamard_output(w, res);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
