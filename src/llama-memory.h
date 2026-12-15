@@ -29,6 +29,11 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // tiered KV cache (llama_kv_cache_tiered): recent positions kept in the main cache, 0 = disabled
+    uint32_t  kv_tier_recent;
+    ggml_type type_k_host;
+    ggml_type type_v_host;
 };
 
 // the tensor contexts and backend buffers of a memory instance

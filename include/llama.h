@@ -446,6 +446,13 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // tiered KV cache [EXPERIMENTAL]: the most recent kv_tier_recent positions of each sequence stay in the
+        // main cache (type_k / type_v, on the device), every position is also kept in a host-memory cache of
+        // type type_k_host / type_v_host; attention reads both tiers. 0 = disabled. Requires flash attention.
+        uint32_t       kv_tier_recent;
+        enum ggml_type type_k_host;
+        enum ggml_type type_v_host;
     };
 
     struct llama_model_tensor_override {

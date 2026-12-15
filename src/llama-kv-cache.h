@@ -12,6 +12,7 @@ struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
 struct llama_context;
+struct llama_kv_tier_presence;
 
 //
 // llama_kv_cache
@@ -255,6 +256,11 @@ public:
     void set_input_k_shift(ggml_tensor * dst) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+
+    // host tier of llama_kv_cache_tiered: as set_input_attn_mask, and also drop the cells that the device tier `dev`
+    // attends to (p1 - p0 < n_recent and the position is present in dev), so the two tiers split the keys exactly
+    void set_input_attn_mask_tier(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn,
+            uint32_t n_recent, const llama_kv_cache & dev) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -400,6 +406,9 @@ private:
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
+
+    void set_input_attn_mask_any(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn,
+            uint32_t n_recent, const struct llama_kv_tier_presence * dev_pos) const;
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {
@@ -480,6 +489,8 @@ public:
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_attn_mask_tier(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn,
+            uint32_t n_recent, const llama_kv_cache_context & dev) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;

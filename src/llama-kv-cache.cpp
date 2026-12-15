@@ -1805,6 +1805,18 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
     }
 }
 
+// positions of each sequence that the device tier of a tiered cache holds, over [base, base + bits.size())
+struct llama_kv_tier_presence {
+    std::vector<llama_pos>            base;
+    std::vector<std::vector<uint8_t>> bits;
+
+    bool has(llama_seq_id seq_id, llama_pos p) const {
+        const auto & b = bits[seq_id];
+        const int64_t i = (int64_t) p - base[seq_id];
+        return i >= 0 && i < (int64_t) b.size() && b[i];
+    }
+};
+
 struct args_set_input_attn_mask {
     const llama_hparams & hparams;
     const llama_ubatch  * ubatch;
@@ -1824,6 +1836,11 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // host tier of llama_kv_cache_tiered: drop the cells the device tier attends to,
+    // i.e. p1 - p0 < n_recent and position p0 present in the device tier (dev_pos)
+    uint32_t                       n_recent = 0;
+    const llama_kv_tier_presence * dev_pos  = nullptr;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1946,7 +1963,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (!alibi) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        if (p0 + (int32_t) (n_swa + args.n_recent + 32) >= seq_pos_min[seq_id]) {
                             idxs.push_back(c);
                         }
                     }
@@ -1977,6 +1994,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
                         goto skip;
                     }
+                }
+
+                // host tier: the device tier attends to this cell
+                if (args.n_recent > 0 && p1 - p0 < (int32_t) args.n_recent && args.dev_pos->has(seq_id, p0)) {
+                    goto skip;
                 }
 
                 if (alibi) {
@@ -2033,6 +2055,52 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    set_input_attn_mask_any(attn_mask, ubatch, causal_attn, 0, nullptr);
+}
+
+void llama_kv_cache::set_input_attn_mask_tier(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn,
+        uint32_t n_recent, const llama_kv_cache & dev) const {
+    GGML_ASSERT(attn_mask.rows == nullptr && "the tiered KV cache does not use kv_rows");
+
+    // positions [min - n_recent, max] of each sequence of the ubatch that the device tier holds
+    llama_kv_tier_presence pres;
+    pres.base.assign(LLAMA_MAX_SEQ, 0);
+    pres.bits.resize(LLAMA_MAX_SEQ);
+
+    std::vector<llama_pos> p_min(LLAMA_MAX_SEQ, INT32_MAX);
+    std::vector<llama_pos> p_max(LLAMA_MAX_SEQ, -1);
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        p_min[seq_id] = std::min(p_min[seq_id], ubatch->pos[i]);
+        p_max[seq_id] = std::max(p_max[seq_id], ubatch->pos[i]);
+    }
+
+    for (llama_seq_id seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
+        if (p_max[seq_id] < 0) {
+            continue;
+        }
+        const llama_pos base = std::max<llama_pos>(0, p_min[seq_id] - (llama_pos) n_recent);
+        pres.base[seq_id] = base;
+        auto & bits = pres.bits[seq_id];
+        bits.assign(p_max[seq_id] - base + 1, 0);
+
+        const auto & cells = dev.v_cells[dev.seq_to_stream[seq_id]];
+        for (uint32_t j = 0; j < cells.size(); ++j) {
+            if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                continue;
+            }
+            const llama_pos p = cells.pos_get(j);
+            if (p >= base && p <= p_max[seq_id]) {
+                bits[p - base] = 1;
+            }
+        }
+    }
+
+    set_input_attn_mask_any(attn_mask, ubatch, causal_attn, n_recent, &pres);
+}
+
+void llama_kv_cache::set_input_attn_mask_any(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn,
+        uint32_t n_recent, const llama_kv_tier_presence * dev_pos) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -2091,6 +2159,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.n_recent         =*/ n_recent,
+            /*.dev_pos          =*/ dev_pos,
         };
 
         if (dst->type == GGML_TYPE_F16) {
@@ -3387,6 +3457,11 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+}
+
+void llama_kv_cache_context::set_input_attn_mask_tier(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn,
+        uint32_t n_recent, const llama_kv_cache_context & dev) const {
+    kv->set_input_attn_mask_tier(attn_mask, ubatch, causal_attn, n_recent, *dev.kv);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

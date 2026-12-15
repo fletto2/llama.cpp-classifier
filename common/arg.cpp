@@ -2457,6 +2457,46 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(
+        {"--kv-tier-window"}, "N",
+        "tiered KV cache: keep the N most recent positions of each sequence in the main KV cache (-ctk / -ctv,\n"
+        "on the device) and every position also in host memory (--kv-host-type), attention reads both tiers;\n"
+        "needs flash attention, plain-attention models only (default: 0 = disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-tier-window must be >= 0");
+            }
+            params.kv_tier_window = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_KV_TIER_WINDOW"));
+    add_opt(common_arg(
+        {"--kv-host-type"}, "TYPE",
+        string_format(
+            "tiered KV cache: data type of K and V in the host tier\n"
+            "allowed values: %s\n"
+            "(default: %s)",
+            get_all_kv_cache_types().c_str(),
+            ggml_type_name(params.cache_type_k_host)
+        ),
+        [](common_params & params, const std::string & value) {
+            params.cache_type_k_host = kv_cache_type_from_str(value);
+            params.cache_type_v_host = params.cache_type_k_host;
+        }
+    ).set_env("LLAMA_ARG_KV_HOST_TYPE"));
+    add_opt(common_arg(
+        {"--kv-host-type-k"}, "TYPE",
+        "tiered KV cache: data type of K in the host tier (overrides --kv-host-type)",
+        [](common_params & params, const std::string & value) {
+            params.cache_type_k_host = kv_cache_type_from_str(value);
+        }
+    ).set_env("LLAMA_ARG_KV_HOST_TYPE_K"));
+    add_opt(common_arg(
+        {"--kv-host-type-v"}, "TYPE",
+        "tiered KV cache: data type of V in the host tier (overrides --kv-host-type)",
+        [](common_params & params, const std::string & value) {
+            params.cache_type_v_host = kv_cache_type_from_str(value);
+        }
+    ).set_env("LLAMA_ARG_KV_HOST_TYPE_V"));
+    add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
         [](common_params & params) {
