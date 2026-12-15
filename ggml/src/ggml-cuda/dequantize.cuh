@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 #include "common-float.cuh"
+#include "common-math.cuh"
 #include "convert.cuh"
 
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
