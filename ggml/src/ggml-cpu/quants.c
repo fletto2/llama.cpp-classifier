@@ -35,6 +35,61 @@ void quantize_row_ptq1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     quantize_row_ptq1_0_ref(x, y, k);
 }
 
+void quantize_row_gauss8d(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_gauss8d_ref(x, y, k);
+}
+
+// GAUSS8D x F32: the codebook is real-valued, so the activations stay in F32 (no Q8 rounding of src1)
+void ggml_vec_dot_gauss8d_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_GAUSS8D == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_gauss8d * GGML_RESTRICT x = (const block_gauss8d *) vx;
+    const float * GGML_RESTRICT y = (const float *) vy;
+    const float * bank = ggml_gauss8d_get_codebooks();
+    const int nb = n / QK_GAUSS8D;
+
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256i bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i, y += QK_GAUSS8D) {
+        const float * cb = bank + (size_t) (x[i].cb & (GGML_GAUSS8D_MAX_CODEBOOKS - 1))*256*8;
+        __m256 blk = _mm256_setzero_ps();
+        for (int v = 0; v < QK_GAUSS8D/8; ++v) {
+            const __m256i m = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(x[i].sgn[v]), bits), bits);
+            const __m256  c = _mm256_xor_ps(_mm256_loadu_ps(cb + 8*x[i].idx[v]), _mm256_castsi256_ps(_mm256_slli_epi32(m, 31)));
+            blk = _mm256_fmadd_ps(c, _mm256_loadu_ps(y + 8*v), blk);
+        }
+        const float scale = ((float) x[i].sc / 255.0f) * GGML_CPU_FP16_TO_FP32(x[i].d);
+        acc = _mm256_fmadd_ps(blk, _mm256_set1_ps(scale), acc);
+    }
+    __m128 r = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_movehdup_ps(r));
+    *s = _mm_cvtss_f32(r);
+#else
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i, y += QK_GAUSS8D) {
+        const float * cb = bank + (size_t) (x[i].cb & (GGML_GAUSS8D_MAX_CODEBOOKS - 1))*256*8;
+        float blk = 0.0f;
+        for (int v = 0; v < QK_GAUSS8D/8; ++v) {
+            const float * c = cb + 8*x[i].idx[v];
+            const int sg = x[i].sgn[v];
+            for (int j = 0; j < 8; ++j) {
+                const float cv = (sg >> j & 1) ? -c[j] : c[j];
+                blk += cv*y[8*v + j];
+            }
+        }
+        sumf += blk * (((float) x[i].sc / 255.0f) * GGML_CPU_FP16_TO_FP32(x[i].d));
+    }
+    *s = sumf;
+#endif
+}
+
 void quantize_row_tq2_t(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_tq2_t_ref(x, y, k);
 }

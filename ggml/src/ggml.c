@@ -763,6 +763,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_tqp6,
         .from_float_ref           = (ggml_from_float_t) quantize_row_tqp6_ref,
     },
+    [GGML_TYPE_GAUSS8D] = {
+        .type_name                = "gauss8d",
+        .blck_size                = QK_GAUSS8D,
+        .type_size                = sizeof(block_gauss8d),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_gauss8d,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_gauss8d_ref,
+    },
     [GGML_TYPE_TQP7] = {
         .type_name                = "tqp7",
         .blck_size                = QK_TQP,
@@ -1555,6 +1563,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_TQP5:         wtype = GGML_TYPE_TQP5; break;
         case GGML_FTYPE_MOSTLY_TQP6:         wtype = GGML_TYPE_TQP6; break;
         case GGML_FTYPE_MOSTLY_TQP7:         wtype = GGML_TYPE_TQP7; break;
+        case GGML_FTYPE_MOSTLY_GAUSS8D:      wtype = GGML_TYPE_GAUSS8D; break;
         case GGML_FTYPE_MOSTLY_Q5_0:          wtype = GGML_TYPE_Q5_0;  break;
         case GGML_FTYPE_MOSTLY_Q5_1:          wtype = GGML_TYPE_Q5_1;  break;
         case GGML_FTYPE_MOSTLY_Q8_0:          wtype = GGML_TYPE_Q8_0;  break;
@@ -8560,6 +8569,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_TQP5:   result = quantize_tqp5  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQP6:   result = quantize_tqp6  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQP7:   result = quantize_tqp7  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_GAUSS8D: result = quantize_gauss8d(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ1_0:   result = quantize_tq1_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ2_0:   result = quantize_tq2_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ2_XXS: result = quantize_iq2_xxs(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

@@ -250,6 +250,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
 #endif
     },
+    [GGML_TYPE_GAUSS8D] = {
+        .from_float               = quantize_row_gauss8d,
+        .vec_dot                  = ggml_vec_dot_gauss8d_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_TQ2_T] = {
         .from_float               = quantize_row_tq2_t,
         .vec_dot                  = ggml_vec_dot_tq2_t_q8_0,

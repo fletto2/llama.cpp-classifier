@@ -10,6 +10,9 @@ typedef to_t_cuda_t<float> to_fp32_cuda_t;
 typedef to_t_cuda_t<half> to_fp16_cuda_t;
 typedef to_t_cuda_t<nv_bfloat16> to_bf16_cuda_t;
 
+// copy the GAUSS8D codebook bank (ggml_gauss8d_get_codebooks) to the current device if it changed
+void ggml_cuda_gauss8d_sync_bank(cudaStream_t stream);
+
 to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type);
 
 to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);
