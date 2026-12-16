@@ -460,18 +460,19 @@ llama_model_qwen4exp::graph::build_hc_mix(
 //     [Q and alpha of layer 0 are exactly at their initial values (identity, 0): they only act on the carried bus]
 //   - the carried bus is rotated by Q before the decay: e' = sigmoid(alpha) * (e Q) + silu(h V)  (LLAMA_G8D_HWY_Q=eq)
 //   - t is scaled per aperture group of n_embd/64 contiguous channels by 1 + (e' W_t + b_t)    (LLAMA_G8D_HWY_TMOD=contig)
-// Alternatives for testing: LLAMA_G8D_HWY=off, LLAMA_G8D_HWY_SITE=attn|ffn, LLAMA_G8D_HWY_Q=eq|qe|none,
+// Off by default: on wikitext-2 (16 x 512 tokens, KL against UD-Q8_K_XL) no variant beat the model without it
+// (KLD 0.451 off, 0.456-0.470 with the variants). Enable with LLAMA_G8D_HWY=on. Alternatives: LLAMA_G8D_HWY_SITE=attn|ffn, LLAMA_G8D_HWY_Q=eq|qe|none,
 // LLAMA_G8D_HWY_TMOD=contig|strided|none.
 namespace {
 struct g8d_hwy_cfg {
-    bool on   = true;
+    bool on   = false;
     int  site = 0; // 0 ffn, 1 attn
     int  q    = 0; // 0: e Q, 1: e Q^T, 2: no Q
     int  tmod = 0; // 0: contiguous groups, 1: strided groups, 2: none
     g8d_hwy_cfg() {
         auto env = [](const char * k) -> std::string { const char * v = getenv(k); return v ? v : ""; };
         const std::string on_s = env("LLAMA_G8D_HWY"), site_s = env("LLAMA_G8D_HWY_SITE"), q_s = env("LLAMA_G8D_HWY_Q"), t_s = env("LLAMA_G8D_HWY_TMOD");
-        on   = on_s != "off" && on_s != "0";
+        on   = on_s == "on" || on_s == "1";
         site = site_s == "attn" ? 1 : 0;
         q    = q_s == "qe" ? 1 : q_s == "none" ? 2 : 0;
         tmod = t_s == "strided" ? 1 : t_s == "none" ? 2 : 0;
