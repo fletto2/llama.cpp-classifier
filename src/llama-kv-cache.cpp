@@ -313,10 +313,13 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
+        // NVFP4 is left unrotated: its FP8 scale per 16 values already isolates outlier channels, and
+        // after a Hadamard rotation the E2M1 grid fits the near-Gaussian rows worse than q4_0 does
+        // (Qwen3-1.7B, wikitext-2, c 512: PPL 45.3 rotated vs 15.8 unrotated, f16 15.6)
         bool attn_rot_k =
             !attn_rot_disable &&
             n_embd_head_k_all > 0 &&
-            ggml_is_quantized(type_k) &&
+            ggml_is_quantized(type_k) && type_k != GGML_TYPE_NVFP4 &&
             hparams.n_embd_head_k() % 64 == 0;
 
         // always create Hadamard rotation tensors for lightning indexer keys
@@ -327,7 +330,7 @@ llama_kv_cache::llama_kv_cache(
         const bool attn_rot_v =
             !attn_rot_disable &&
             n_embd_head_v_all > 0 &&
-            ggml_is_quantized(type_v) &&
+            ggml_is_quantized(type_v) && type_v != GGML_TYPE_NVFP4 &&
             hparams.n_embd_head_v() % 64 == 0;
 
         if (attn_rot_k) {
