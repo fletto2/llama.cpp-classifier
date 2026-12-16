@@ -2248,7 +2248,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         ml.get_key(LLM_KV_PRISM_HADAMARD_TRANSFORM, transform);
         ml.get_key(LLM_KV_PRISM_HADAMARD_AXIS, axis);
         ml.get_key(LLM_KV_PRISM_HADAMARD_SIGN_MODE, sign_mode);
-        ml.get_arr(LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES, weight_names);
+        ml.get_arr(LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES, weight_names, false);
+        std::vector<std::string> output_names;
+        ml.get_arr(LLM_KV_PRISM_HADAMARD_OUTPUT_WEIGHT_NAMES, output_names, false);
 
         if (block_size == 0 || (block_size & (block_size - 1)) != 0) {
             throw std::runtime_error(format("invalid prism.hadamard.block_size: %u", block_size));
@@ -2262,7 +2264,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         if (sign_mode != "identity" && sign_mode != "explicit") {
             throw std::runtime_error(format("unsupported prism.hadamard.sign_mode: %s", sign_mode.c_str()));
         }
-        if (weight_names.empty()) {
+        if (weight_names.empty() && output_names.empty()) {
             throw std::runtime_error("prism.hadamard.weight_names is empty");
         }
 
@@ -2376,6 +2378,21 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 throw std::runtime_error(format("duplicate prism.hadamard inverse weight: %s", name.c_str()));
             }
         }
+
+        // fork extension: weights stored as H*W (GAUSS8D had_out), y = H*(W_stored*x); build_lora_mm / build_lora_mm_id
+        // rotate the matmul result. Linear, so a MoE's per-expert rotation commutes with the routing weights.
+        for (const auto & name : output_names) {
+            if (!is_foldable_weight(name)) {
+                throw std::runtime_error(format(
+                    "prism.hadamard: output weight '%s' is not on a verified Hadamard-aware matmul path", name.c_str()));
+            }
+            if (sign_mode != "identity") {
+                throw std::runtime_error("prism.hadamard.output_weight_names requires sign_mode identity");
+            }
+            if (!hdmd.output_blocks.emplace(name, block_size).second) {
+                throw std::runtime_error(format("duplicate prism.hadamard output weight: %s", name.c_str()));
+            }
+        }
     }
 
     if (hdmd.tied_output) {
@@ -2395,7 +2412,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
 // each tensor goes on the buffer type of its weights (never a CPU extra type), and each transform goes in hdmd.rot or hdmd.inv
 void llama_model_base::load_tensors_hadamard() {
-    if (hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty()) {
+    if (hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty() && hdmd.output_blocks.empty()) {
         return;
     }
 
@@ -2411,6 +2428,7 @@ void llama_model_base::load_tensors_hadamard() {
     const std::pair<const std::unordered_map<std::string, uint32_t> *, llama_hadamard_rotations *> groups[] = {
         { &hdmd.weight_blocks,  &hdmd.rot },
         { &hdmd.inverse_blocks, &hdmd.inv  },
+        { &hdmd.output_blocks,  &hdmd.out  },
     };
     // inverse transforms use the buffer type of the forward rotations, not the host type of a CPU-mapped table (no PCIe round trip per token)
     ggml_backend_buffer_type_t preferred_buft = nullptr;
@@ -2427,12 +2445,20 @@ void llama_model_base::load_tensors_hadamard() {
                 }
             }
             if (weight == nullptr) {
+                // a weight of an MTP block that this context does not load (the trunk has hparams.n_layer blocks)
+                int bid = -1;
+                if (sscanf(weight_name.c_str(), "blk.%d.", &bid) == 1 && bid >= (int) hparams.n_layer()) {
+                    LLAMA_LOG_DEBUG("%s: prism.hadamard: %s is not loaded, skipped\n", __func__, weight_name.c_str());
+                    continue;
+                }
                 throw std::runtime_error(format("prism.hadamard weight not found: %s", weight_name.c_str()));
             }
-            if (weight->ne[0] % block_size != 0) {
+            // an output rotation acts on the rows (ne[1]) of the weight, the others on its input dimension
+            const int64_t rot_dim = target == &hdmd.out ? weight->ne[1] : weight->ne[0];
+            if (rot_dim % block_size != 0) {
                 throw std::runtime_error(format(
-                    "prism.hadamard block size %u does not divide input dimension %lld for %s",
-                    block_size, (long long) weight->ne[0], weight_name.c_str()));
+                    "prism.hadamard block size %u does not divide the %s dimension %lld for %s",
+                    block_size, target == &hdmd.out ? "output" : "input", (long long) rot_dim, weight_name.c_str()));
             }
             if (weight->buffer == nullptr) {
                 throw std::runtime_error(format("prism.hadamard weight has no buffer: %s", weight_name.c_str()));
@@ -2500,7 +2526,7 @@ void llama_model_base::load_tensors_hadamard() {
             }
 
             ggml_tensor * sign_tensor = nullptr;
-            if (!hdmd.sign_data.empty()) {
+            if (!hdmd.sign_data.empty() && target != &hdmd.out) {
                 const uint32_t width = (uint32_t) weight->ne[0];
                 const auto sd = hdmd.sign_data.find(width);
                 if (sd == hdmd.sign_data.end()) {
@@ -2555,8 +2581,8 @@ void llama_model_base::load_tensors_hadamard() {
         }
     }
 
-    LLAMA_LOG_INFO("%s: loaded %zu Hadamard-folded weight(s) (%zu inverse-lookup) using %zu rotation(s) and %zu sign vector(s)\n",
-            __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
+    LLAMA_LOG_INFO("%s: loaded %zu Hadamard-folded weight(s) (%zu inverse-lookup, %zu output-rotated) using %zu rotation(s) and %zu sign vector(s)\n",
+            __func__, hdmd.rot.size() + hdmd.inv.size() + hdmd.out.size(), hdmd.inv.size(), hdmd.out.size(), rotations.size(), sign_tensors.size());
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {

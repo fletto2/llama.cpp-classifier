@@ -1261,6 +1261,11 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // the matmul result of an output-rotated weight (prism.hadamard.output_weight_names) gets its rotation
+    ggml_tensor * build_hadamard_output(
+            ggml_tensor * w,
+            ggml_tensor * res) const;
+
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;

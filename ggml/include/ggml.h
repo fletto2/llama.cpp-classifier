@@ -278,7 +278,11 @@ extern "C" {
         // Avalon's IQ3_K / IQ3_KS (ids 43 / 44 there, which clash with upstream's F8_E4M3 here)
         GGML_TYPE_IQ3_K   = 150, // ik_llama.cpp's IQ3_K (type 138 there): same block and grid
         GGML_TYPE_IQ3_KS  = 151, // ik_llama.cpp's IQ3_KS codebook and layout, a block scale instead of its row scale (104 B / 256)
-        GGML_TYPE_COUNT   = 152,
+        // InVRAM Labs' open Gauss8D-AbsVQ (.g8d v1, Apache-2.0 spec): 8-dim vectors from a 256-entry
+        // positive codebook + 8 sign bits, u8 group scale, fp16 super-scale; group 64, 2.5 bpw here
+        // (the super-scale is replicated per row, see block_gauss8d in ggml-common.h)
+        GGML_TYPE_GAUSS8D = 152,
+        GGML_TYPE_COUNT   = 153,
     };
 
     // [TAG_GGML_PREC]
@@ -342,6 +346,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_TQP5   = 133, // except 1d tensors (pair trellis K=5, group 128)
         GGML_FTYPE_MOSTLY_TQP6   = 134, // except 1d tensors (pair trellis K=6, group 128)
         GGML_FTYPE_MOSTLY_TQP7   = 135, // except 1d tensors (pair trellis K=7, group 128)
+        GGML_FTYPE_MOSTLY_GAUSS8D = 136, // except 1d tensors (Gauss8D-AbsVQ, group 64)
     };
 
     // available tensor operations:
@@ -2871,6 +2876,16 @@ extern "C" {
 
     // some quantization type cannot be used without an importance matrix
     GGML_API bool ggml_quantize_requires_imatrix(enum ggml_type type);
+
+    // GAUSS8D codebook bank: up to GGML_GAUSS8D_MAX_CODEBOOKS codebooks of 256 x 8 floats, chosen per block by
+    // block_gauss8d.cb. Slot 0 starts as the canonical Gauss8D codebook (seed 7, 35-iteration k-means of |N(0, I8)|,
+    // as built by the Apache-2.0 reference). Values are rounded to fp16 on entry, as the reference decoder does.
+    // The bank is process-global: a model file carrying its own bank (gauss8d.codebook_bank) replaces it on load.
+    #define GGML_GAUSS8D_MAX_CODEBOOKS 8
+    GGML_API void          ggml_gauss8d_set_codebooks(const float * bank, int n_codebooks); // bank == NULL: canonical only
+    GGML_API const float * ggml_gauss8d_get_codebooks(void);         // [GGML_GAUSS8D_MAX_CODEBOOKS][256][8]
+    GGML_API uint32_t      ggml_gauss8d_codebooks_version(void);     // bumped by every set
+    GGML_API const float * ggml_gauss8d_canonical_codebook(void);    // [256][8] exact F32 (sha256 68133425...)
 
     // calls ggml_quantize_init internally (i.e. can allocate memory)
     GGML_API size_t ggml_quantize_chunk(

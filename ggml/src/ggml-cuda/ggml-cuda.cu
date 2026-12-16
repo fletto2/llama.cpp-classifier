@@ -1168,6 +1168,13 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         return GGML_STATUS_SUCCESS;
     }
 
+    if (tensor->type == GGML_TYPE_GAUSS8D) {
+        // copy the codebook bank to this device now, outside any CUDA graph capture
+        ggml_cuda_set_device(ctx->device);
+        ggml_cuda_gauss8d_sync_bank(cudaStreamPerThread);
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
+
     if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         // initialize padding to 0 to avoid possible NaN values
         const size_t original_size = ggml_nbytes(tensor);
@@ -3754,6 +3761,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_TQP5:
                     case GGML_TYPE_TQP6:
                     case GGML_TYPE_TQP7:
+                    case GGML_TYPE_GAUSS8D: // dequantize + cuBLAS (no MMVQ / MMQ kernel)
                         return true;
                     default:
                         return false;

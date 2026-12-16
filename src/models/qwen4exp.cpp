@@ -335,6 +335,25 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         load_block(il, trunk_flags);
     }
 
+    // optional Gauss8D error highway (convert_g8d_to_gguf.py): shapes from the file, all or nothing per layer
+    for (int il = 0; il < n_layer && !(trunk_flags & TENSOR_SKIP); ++il) {
+        const ggml_tensor * v_meta = ml.get_tensor_meta(tn(LLM_TENSOR_G8D_HWY_V, il).str().c_str());
+        if (!v_meta) {
+            continue;
+        }
+        const int64_t bus = v_meta->ne[1];
+        const ggml_tensor * bt_meta = ml.get_tensor_meta(tn(LLM_TENSOR_G8D_HWY_B_T, il).str().c_str());
+        const int64_t n_grp = bt_meta ? bt_meta->ne[0] : 1;
+        auto & layer = layers[il];
+        layer.g8d_hwy_t     = create_tensor(tn(LLM_TENSOR_G8D_HWY_T,     il), { n_embd },        trunk_flags);
+        layer.g8d_hwy_alpha = create_tensor(tn(LLM_TENSOR_G8D_HWY_ALPHA, il), { bus },           trunk_flags);
+        layer.g8d_hwy_v     = create_tensor(tn(LLM_TENSOR_G8D_HWY_V,     il), { n_embd, bus },   trunk_flags);
+        layer.g8d_hwy_u     = create_tensor(tn(LLM_TENSOR_G8D_HWY_U,     il), { bus, n_embd },   trunk_flags);
+        layer.g8d_hwy_q     = create_tensor(tn(LLM_TENSOR_G8D_HWY_Q,     il), { bus, bus },      trunk_flags | TENSOR_NOT_REQUIRED);
+        layer.g8d_hwy_w_t   = create_tensor(tn(LLM_TENSOR_G8D_HWY_W_T,   il), { bus, n_grp },    trunk_flags | TENSOR_NOT_REQUIRED);
+        layer.g8d_hwy_b_t   = create_tensor(tn(LLM_TENSOR_G8D_HWY_B_T,   il), { n_grp },         trunk_flags | TENSOR_NOT_REQUIRED);
+    }
+
     // the MTP block: one full-attention QSA layer fed by [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream
     for (int il = n_layer; il < n_layer_all; ++il) {
         load_block(il, mtp_flags);
@@ -432,6 +451,82 @@ llama_model_qwen4exp::graph::build_hc_mix(
     return { mixed, inject };
 }
 
+// Gauss8D error highway. The open .g8d v1 spec (section 3, Apache-2.0) defines the 1H_SiLU_ErrHwy step
+//     e' = sigmoid(alpha) * e + silu(h V),   h' = h * t + e' U
+// but not where h is taken in a model. The g8d-v1.1 file adds a "twisted" variant with three more tensors, Q (bus x bus,
+// orthogonal), W_t (bus x 64) and b_t (64), which no public document describes. What this function does by default is
+// the reading best supported by the published file (see convert_g8d_to_gguf.py):
+//   - h is the block output before it enters the hyper-connection combine, at the MoE block (LLAMA_G8D_HWY_SITE=ffn)
+//     [Q and alpha of layer 0 are exactly at their initial values (identity, 0): they only act on the carried bus]
+//   - the carried bus is rotated by Q before the decay: e' = sigmoid(alpha) * (e Q) + silu(h V)  (LLAMA_G8D_HWY_Q=eq)
+//   - t is scaled per aperture group of n_embd/64 contiguous channels by 1 + (e' W_t + b_t)    (LLAMA_G8D_HWY_TMOD=contig)
+// Off by default: on wikitext-2 (16 x 512 tokens, KL against UD-Q8_K_XL) no variant beat the model without it
+// (KLD 0.451 off, 0.456-0.470 with the variants). Enable with LLAMA_G8D_HWY=on. Alternatives: LLAMA_G8D_HWY_SITE=attn|ffn, LLAMA_G8D_HWY_Q=eq|qe|none,
+// LLAMA_G8D_HWY_TMOD=contig|strided|none.
+namespace {
+struct g8d_hwy_cfg {
+    bool on   = false;
+    int  site = 0; // 0 ffn, 1 attn
+    int  q    = 0; // 0: e Q, 1: e Q^T, 2: no Q
+    int  tmod = 0; // 0: contiguous groups, 1: strided groups, 2: none
+    g8d_hwy_cfg() {
+        auto env = [](const char * k) -> std::string { const char * v = getenv(k); return v ? v : ""; };
+        const std::string on_s = env("LLAMA_G8D_HWY"), site_s = env("LLAMA_G8D_HWY_SITE"), q_s = env("LLAMA_G8D_HWY_Q"), t_s = env("LLAMA_G8D_HWY_TMOD");
+        on   = on_s == "on" || on_s == "1";
+        site = site_s == "attn" ? 1 : 0;
+        q    = q_s == "qe" ? 1 : q_s == "none" ? 2 : 0;
+        tmod = t_s == "strided" ? 1 : t_s == "none" ? 2 : 0;
+    }
+};
+const g8d_hwy_cfg & g8d_hwy_config() {
+    static const g8d_hwy_cfg cfg;
+    return cfg;
+}
+int g8d_hwy_site() {
+    return g8d_hwy_config().site;
+}
+} // namespace
+
+ggml_tensor * llama_model_qwen4exp::graph::build_g8d_hwy(ggml_tensor * h, ggml_tensor *& e, int il) {
+    const auto & layer = model.layers[il];
+    const auto & cfg   = g8d_hwy_config();
+    if (!layer.g8d_hwy_v || !cfg.on) {
+        return h;
+    }
+    const int64_t nt = h->ne[1];
+
+    ggml_tensor * upd = ggml_silu(ctx0, ggml_mul_mat(ctx0, layer.g8d_hwy_v, h)); // [bus, T]
+    ggml_tensor * e_new = upd;
+    if (e) {
+        ggml_tensor * carried = e;
+        if (layer.g8d_hwy_q && cfg.q != 2) {
+            ggml_tensor * q = cfg.q == 0 ? layer.g8d_hwy_q : ggml_cont(ctx0, ggml_transpose(ctx0, layer.g8d_hwy_q));
+            carried = ggml_mul_mat(ctx0, q, carried);
+        }
+        carried = ggml_mul(ctx0, carried, ggml_sigmoid(ctx0, layer.g8d_hwy_alpha));
+        e_new = ggml_add(ctx0, carried, upd);
+    }
+    cb(e_new, "g8d_hwy_e", il);
+    e = e_new;
+
+    ggml_tensor * ht = ggml_mul(ctx0, h, layer.g8d_hwy_t);
+    if (layer.g8d_hwy_w_t && layer.g8d_hwy_b_t && cfg.tmod != 2) {
+        const int64_t n_grp = layer.g8d_hwy_b_t->ne[0];
+        GGML_ASSERT(n_embd % n_grp == 0);
+        ggml_tensor * z = ggml_add(ctx0, ggml_mul_mat(ctx0, layer.g8d_hwy_w_t, e_new), layer.g8d_hwy_b_t); // [n_grp, T]
+        z = ggml_scale_bias(ctx0, z, 1.0f, 1.0f);
+        if (cfg.tmod == 0) {
+            ht = ggml_mul(ctx0, ggml_reshape_3d(ctx0, ht, n_embd/n_grp, n_grp, nt), ggml_reshape_3d(ctx0, z, 1, n_grp, nt));
+        } else {
+            ht = ggml_mul(ctx0, ggml_reshape_3d(ctx0, ht, n_grp, n_embd/n_grp, nt), ggml_reshape_3d(ctx0, z, n_grp, 1, nt));
+        }
+        ht = ggml_reshape_2d(ctx0, ht, n_embd, nt);
+    }
+    ggml_tensor * out = ggml_add(ctx0, ht, ggml_mul_mat(ctx0, layer.g8d_hwy_u, e_new));
+    cb(out, "g8d_hwy_out", il);
+    return out;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         ggml_tensor * residual,
         ggml_tensor * block_out,
@@ -509,6 +604,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    ggml_tensor * hwy_e = nullptr; // Gauss8D error-highway bus, carried from layer to layer
+
     for (int il = 0; il < n_layer; ++il) {
         const bool tap_layer = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
 
@@ -541,10 +638,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
         }
 
+        if (g8d_hwy_site() == 1) {
+            cur = build_g8d_hwy(cur, hwy_e, il);
+        }
+
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             // everything below is per token, so drop the rows that produce no output
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
+            if (hwy_e) {
+                hwy_e = ggml_get_rows(ctx0, hwy_e, inp_out_ids);
+            }
 
             res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
             res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
@@ -564,6 +668,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
+
+        if (g8d_hwy_site() == 0) {
+            cur = build_g8d_hwy(cur, hwy_e, il);
+        }
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cinttypes>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <future>
@@ -55,6 +56,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_TQP5:   name = LLAMA_FTYPE_PREFIX "TQP5 - 2.625 bpw pair trellis (group 128)"; break;
         case LLAMA_FTYPE_MOSTLY_TQP6:   name = LLAMA_FTYPE_PREFIX "TQP6 - 3.125 bpw pair trellis (group 128)"; break;
         case LLAMA_FTYPE_MOSTLY_TQP7:   name = LLAMA_FTYPE_PREFIX "TQP7 - 3.625 bpw pair trellis (group 128)"; break;
+        case LLAMA_FTYPE_MOSTLY_GAUSS8D: name = LLAMA_FTYPE_PREFIX "GAUSS8D - 2.5 bpw Gauss8D-AbsVQ (group 64)"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0:      name = LLAMA_FTYPE_PREFIX "Q5_0"; break;
@@ -940,6 +942,33 @@ llama_model_loader::llama_model_loader(
             }
         }
 
+        // GAUSS8D blocks pick a codebook from the process-wide bank; a file may carry its own bank
+        // (gauss8d.codebook_bank, n x 256 x 8 F32), otherwise slot 0 is the canonical codebook
+        if (n_type[GGML_TYPE_GAUSS8D] > 0) {
+            const int64_t kid = gguf_find_key(metadata, "gauss8d.codebook_bank");
+            if (kid >= 0) {
+                if (gguf_get_kv_type(metadata, kid) != GGUF_TYPE_ARRAY || gguf_get_arr_type(metadata, kid) != GGUF_TYPE_FLOAT32) {
+                    throw std::runtime_error("gauss8d.codebook_bank must be an array of float32");
+                }
+                const size_t n = gguf_get_arr_n(metadata, kid);
+                if (n == 0 || n % (256*8) != 0 || n / (256*8) > GGML_GAUSS8D_MAX_CODEBOOKS) {
+                    throw std::runtime_error(format("gauss8d.codebook_bank has %zu values, expected n x 2048 with n <= %d",
+                        n, GGML_GAUSS8D_MAX_CODEBOOKS));
+                }
+                const float * bank = (const float *) gguf_get_arr_data(metadata, kid);
+                for (size_t i = 0; i < n; ++i) {
+                    if (!std::isfinite(bank[i])) {
+                        throw std::runtime_error("gauss8d.codebook_bank contains a non-finite value");
+                    }
+                }
+                ggml_gauss8d_set_codebooks(bank, (int) (n / (256*8)));
+                LLAMA_LOG_INFO("%s: GAUSS8D: %zu codebook(s) from the file (process-wide bank)\n", __func__, n / (256*8));
+            } else {
+                ggml_gauss8d_set_codebooks(nullptr, 0);
+                LLAMA_LOG_INFO("%s: GAUSS8D: canonical codebook\n", __func__);
+            }
+        }
+
         switch (type_max) {
             case GGML_TYPE_F32:     ftype = LLAMA_FTYPE_ALL_F32;        break;
             case GGML_TYPE_F16:     ftype = LLAMA_FTYPE_MOSTLY_F16;     break;
@@ -978,6 +1007,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_TQP5:  ftype = LLAMA_FTYPE_MOSTLY_TQP5;  break;
             case GGML_TYPE_TQP6:  ftype = LLAMA_FTYPE_MOSTLY_TQP6;  break;
             case GGML_TYPE_TQP7:  ftype = LLAMA_FTYPE_MOSTLY_TQP7;  break;
+            case GGML_TYPE_GAUSS8D: ftype = LLAMA_FTYPE_MOSTLY_GAUSS8D; break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));

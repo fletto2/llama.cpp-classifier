@@ -206,6 +206,23 @@ typedef struct {
 } block_ptq1_0;
 static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0/64 + (QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5, "wrong ptq1_0 block size/padding");
 
+// GAUSS8D: Gauss8D-AbsVQ, the open .g8d v1 weight layout (InVRAM Labs, Apache-2.0 spec), group 64.
+// A group is 8 vectors of 8 weights. Vector v is cb[idx[v]] (a positive 8-dim codeword) with lane j negated when bit
+// j of sgn[v] is set, and the group is scaled by (sc / 255) * d:
+//     w[8v + j] = (sgn[v] >> j & 1 ? -1 : 1) * cb[idx[v]][j] * ((sc / 255.0f) * fp16(d))
+// cb is the fp16-rounded codebook number `cb` of the process-wide bank (ggml_gauss8d_set_codebooks); 0 is the
+// canonical one. In .g8d, d is a super-scale shared by 64 output rows; here every row carries its own copy, which
+// costs 2.5 bpw instead of 2.129 but keeps the block self-contained.
+#define QK_GAUSS8D 64
+typedef struct {
+    ggml_half d;                // super-scale (.g8d super_s)
+    uint8_t   sc;               // group scale numerator (.g8d s_q8)
+    uint8_t   cb;               // codebook in the bank (0 .. GGML_GAUSS8D_MAX_CODEBOOKS-1)
+    uint8_t   idx[QK_GAUSS8D/8]; // codeword per 8-vector
+    uint8_t   sgn[QK_GAUSS8D/8]; // sign bits per 8-vector (bit j = lane j negative)
+} block_gauss8d;
+static_assert(sizeof(block_gauss8d) == sizeof(ggml_half) + 2 + QK_GAUSS8D/4, "wrong gauss8d block size/padding");
+
 // TQ2_T: trellis-coded 2.125 bpw (QTIP-style bitshift trellis, L=16 K=8 V=4, group 128).
 // The 32 qs bytes are the low bytes of a tail-biting 16-bit state path: step t
 // (weights 4t..4t+3) has state s = qs[(t+31) % 32] << 8 | qs[t], and weight 4t+j is

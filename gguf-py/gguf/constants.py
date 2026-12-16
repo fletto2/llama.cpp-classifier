@@ -7857,6 +7857,7 @@ class GGMLQuantizationType(IntEnum):
     TQP7    = 149
     IQ3_K   = 150  # Avalon's 43, ik_llama.cpp's 138
     IQ3_KS  = 151  # Avalon's 44: ik_llama.cpp's IQ3_KS codebook with a block scale (104 B / 256)
+    GAUSS8D = 152  # Gauss8D-AbsVQ (.g8d v1 layout), group 64, codebook bank in gauss8d.codebook_bank
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7921,6 +7922,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_TQP5          = 147  # except 1d tensors
     MOSTLY_TQP6          = 148  # except 1d tensors
     MOSTLY_TQP7          = 149  # except 1d tensors
+    MOSTLY_GAUSS8D       = 152  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -8130,6 +8132,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.TQP7:    (128, 2 + 8 * 7),
     GGMLQuantizationType.IQ3_K:   (256, 2 + 2 + 2 + QK_K // 32 + QK_K // 4 + QK_K // 8),
     GGMLQuantizationType.IQ3_KS:  (256, 2 + 2 + QK_K // 64 + QK_K // 4 + QK_K // 8),
+    GGMLQuantizationType.GAUSS8D: (64, 2 + 1 + 1 + 8 + 8),
 }
 
 

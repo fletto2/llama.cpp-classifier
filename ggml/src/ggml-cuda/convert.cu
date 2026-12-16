@@ -8,6 +8,8 @@
 #include "tq.cuh"
 
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 
 #define CUDA_Q8_0_NE_ALIGN 2048
 
@@ -544,6 +546,84 @@ static void dequantize_tq_cuda(const void * vx, dst_t * y, const int64_t k, cuda
     dequantize_tq_nc_cuda<type>(vx, y, k, 1, 1, 1, nb, nb, nb, stream);
 }
 
+// GAUSS8D: one thread per 8-weight vector. The codebook bank lives in device memory (one copy per device) and is
+// refreshed from ggml_gauss8d_get_codebooks() whenever its version changes. ggml_cuda_gauss8d_sync_bank is also
+// called when GAUSS8D weights are uploaded, so a bank change never has to be copied while a CUDA graph is captured.
+static __device__ float gauss8d_bank_dev[GGML_GAUSS8D_MAX_CODEBOOKS*256*8];
+
+void ggml_cuda_gauss8d_sync_bank(cudaStream_t stream) {
+    static std::mutex mtx;
+    static uint32_t  dev_version[GGML_CUDA_MAX_DEVICES] = {0};
+
+    const uint32_t version = ggml_gauss8d_codebooks_version();
+    int device;
+    CUDA_CHECK(cudaGetDevice(&device));
+    std::lock_guard<std::mutex> lock(mtx);
+    if (dev_version[device] == version) {
+        return;
+    }
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (stream != nullptr) {
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    }
+    if (capture != cudaStreamCaptureStatusNone) {
+        GGML_ABORT("GAUSS8D codebook bank changed while a CUDA graph is captured; set GGML_CUDA_DISABLE_GRAPHS=1");
+    }
+    // pageable source: the copy is staged before the call returns, so a later bank change cannot race it
+    CUDA_CHECK(cudaMemcpyToSymbolAsync(gauss8d_bank_dev, ggml_gauss8d_get_codebooks(),
+        sizeof(float)*GGML_GAUSS8D_MAX_CODEBOOKS*256*8, 0, cudaMemcpyHostToDevice, stream));
+    dev_version[device] = version;
+}
+
+template <typename dst_t>
+static __global__ void dequantize_block_gauss8d(const void * __restrict__ vx, dst_t * __restrict__ y,
+        const int64_t nvec, const uint3 nb00_fdv, const uint3 ne01_fdv, const uint3 ne02_fdv,
+        const int64_t s01, const int64_t s02, const int64_t s03) {
+    const int64_t g = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; // 8-vector index in the contiguous output
+    if (g >= nvec) {
+        return;
+    }
+    const uint32_t gb = (uint32_t) (g / (QK_GAUSS8D/8));               // block index in the contiguous output
+    const int      v  = (int) (g % (QK_GAUSS8D/8));
+    const uint2 rb   = fast_div_modulo(gb, nb00_fdv);     // rb.x = row, rb.y = block in row
+    const uint2 r01  = fast_div_modulo(rb.x, ne01_fdv);   // r01.y = i01
+    const uint2 r023 = fast_div_modulo(r01.x, ne02_fdv);  // r023.y = i02, r023.x = i03
+    const int64_t ib = r023.x*s03 + r023.y*s02 + r01.y*s01 + rb.y;
+
+    const block_gauss8d * x = (const block_gauss8d *) vx + ib;
+    const float scale = ((float) x->sc / 255.0f) * __half2float(x->d);
+    const float * c   = gauss8d_bank_dev + ((x->cb & (GGML_GAUSS8D_MAX_CODEBOOKS - 1))*256 + x->idx[v])*8;
+    const int     sg  = x->sgn[v];
+    dst_t * yv = y + g*8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float val = (sg >> j & 1) ? -c[j] : c[j];
+        yv[j] = ggml_cuda_cast<dst_t>(val*scale);
+    }
+}
+
+template <typename dst_t>
+static void dequantize_gauss8d_nc_cuda(const void * vx, dst_t * y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % QK_GAUSS8D == 0);
+    const int64_t nb00    = ne00 / QK_GAUSS8D;
+    const int64_t nblocks = nb00*ne01*ne02*ne03;
+    GGML_ASSERT(nblocks <= (int64_t) UINT32_MAX);
+    ggml_cuda_gauss8d_sync_bank(stream);
+    const int64_t nvec = nblocks*(QK_GAUSS8D/8);
+    const int64_t ncta = (nvec + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+    dequantize_block_gauss8d<<<ncta, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(vx, y, nvec,
+        init_fastdiv_values(nb00), init_fastdiv_values(ne01), init_fastdiv_values(ne02), s01, s02, s03);
+}
+
+template <typename dst_t>
+static void dequantize_gauss8d_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k % QK_GAUSS8D == 0);
+    const int64_t nb = k / QK_GAUSS8D;
+    dequantize_gauss8d_nc_cuda(vx, y, k, 1, 1, 1, nb, nb, nb, stream);
+}
+
 template <typename src_t, typename dst_t>
 static __global__ void convert_unary(
         const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
@@ -674,6 +754,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_nvfp4_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_GAUSS8D:
+            return dequantize_gauss8d_cuda;
         case GGML_TYPE_TQ2_T:
             return dequantize_tq_cuda<GGML_TYPE_TQ2_T>;
         case GGML_TYPE_TQK6:
@@ -754,6 +836,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_nvfp4_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_GAUSS8D:
+            return dequantize_gauss8d_cuda;
         case GGML_TYPE_TQ2_T:
             return dequantize_tq_cuda<GGML_TYPE_TQ2_T>;
         case GGML_TYPE_TQK6:
@@ -831,6 +915,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_nvfp4_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_GAUSS8D:
+            return dequantize_gauss8d_cuda;
         case GGML_TYPE_TQ2_T:
             return dequantize_tq_cuda<GGML_TYPE_TQ2_T>;
         case GGML_TYPE_TQK6:
@@ -883,6 +969,8 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16>;
+        case GGML_TYPE_GAUSS8D:
+            return dequantize_gauss8d_nc_cuda;
         case GGML_TYPE_TQ2_T:
             return dequantize_tq_nc_cuda<GGML_TYPE_TQ2_T>;
         case GGML_TYPE_TQK6:
@@ -924,6 +1012,8 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F16:
             return convert_unary_cuda<half, nv_bfloat16>;
+        case GGML_TYPE_GAUSS8D:
+            return dequantize_gauss8d_nc_cuda;
         case GGML_TYPE_TQ2_T:
             return dequantize_tq_nc_cuda<GGML_TYPE_TQ2_T>;
         case GGML_TYPE_TQK6:
@@ -965,6 +1055,8 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16, float>;
+        case GGML_TYPE_GAUSS8D:
+            return dequantize_gauss8d_nc_cuda;
         case GGML_TYPE_TQ2_T:
             return dequantize_tq_nc_cuda<GGML_TYPE_TQ2_T>;
         case GGML_TYPE_TQK6:
