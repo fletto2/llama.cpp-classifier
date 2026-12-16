@@ -35,6 +35,7 @@ class llama_kv_cache_msa_context;
 class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
 class llama_kv_cache_iswa_context;
+class llama_kv_cache_tiered_context;
 class llama_memory_recurrent_context;
 class llama_memory_hybrid_context;
 class llama_memory_hybrid_iswa_context;
@@ -466,6 +467,32 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
+};
+
+// tiered KV cache (llama_kv_cache_tiered): the base members are the device tier, the host_* members the host tier
+class llm_graph_input_attn_kv_tiered : public llm_graph_input_attn_kv {
+public:
+    llm_graph_input_attn_kv_tiered(
+            const llama_hparams & hparams,
+            const llama_cparams & cparams,
+            const llama_kv_cache_tiered_context * mctx_tiered);
+    ~llm_graph_input_attn_kv_tiered() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * host_k_idxs = nullptr; // I64 [n_batch]
+    ggml_tensor * host_v_idxs = nullptr; // I64 [n_batch]
+
+    llm_attn_mask host_attn_mask;
+
+    std::vector<ggml_tensor *> host_k_rot;
+    std::vector<ggml_tensor *> host_v_rot;
+
+    uint32_t n_recent = 0;
+
+    const llama_kv_cache_context * mctx_host;
 };
 
 // V-less input for the KV cache
@@ -1430,6 +1457,20 @@ struct llm_graph_context {
                     int   il,
             ggml_tensor * k_scale = nullptr,
             ggml_tensor * v_scale = nullptr) const;
+
+    // tiered KV cache: attention over the device and the host tier, merged by log-sum-exp
+    ggml_tensor * build_attn_tiered(
+            llm_graph_input_attn_kv_tiered * inp,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * kq_b,
+            ggml_tensor * sinks,
+            ggml_tensor * v_mla,
+                  float   kq_scale,
+                    int   il) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

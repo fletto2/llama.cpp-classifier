@@ -9,6 +9,7 @@
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-tiered.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-msa.h"
@@ -792,6 +793,60 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+
+    return res;
+}
+
+llm_graph_input_attn_kv_tiered::llm_graph_input_attn_kv_tiered(
+        const llama_hparams & hparams,
+        const llama_cparams & cparams,
+        const llama_kv_cache_tiered_context * mctx_tiered) :
+    llm_graph_input_attn_kv(hparams, cparams, mctx_tiered->get_dev()),
+    n_recent(mctx_tiered->get_n_recent()),
+    mctx_host(mctx_tiered->get_host()) {
+}
+
+void llm_graph_input_attn_kv_tiered::set_input(const llama_ubatch * ubatch) {
+    if (self_k_idxs && self_k_idxs->buffer) {
+        mctx->set_input_k_idxs(self_k_idxs, ubatch);
+    }
+    if (self_v_idxs && self_v_idxs->buffer) {
+        mctx->set_input_v_idxs(self_v_idxs, ubatch);
+    }
+    if (host_k_idxs && host_k_idxs->buffer) {
+        mctx_host->set_input_k_idxs(host_k_idxs, ubatch);
+    }
+    if (host_v_idxs && host_v_idxs->buffer) {
+        mctx_host->set_input_v_idxs(host_v_idxs, ubatch);
+    }
+
+    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+        mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
+    // after the device tier has placed this ubatch: the host mask drops what the device tier attends to
+    if (host_attn_mask.raw && host_attn_mask.raw->buffer) {
+        mctx_host->set_input_attn_mask_tier(host_attn_mask, ubatch, cparams.causal_attn, n_recent, *mctx);
+    }
+}
+
+bool llm_graph_input_attn_kv_tiered::can_reuse(const llm_graph_params & params) {
+    const auto * mctx_tiered = dynamic_cast<const llama_kv_cache_tiered_context *>(params.mctx);
+    if (!mctx_tiered) {
+        return false;
+    }
+
+    mctx      = mctx_tiered->get_dev();
+    mctx_host = mctx_tiered->get_host();
+
+    bool res = true;
+
+    res &= n_recent == mctx_tiered->get_n_recent();
+
+    res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    res &= host_k_idxs->ne[0] == params.ubatch.n_tokens;
+
+    res &= can_reuse_kq_mask(self_attn_mask.raw, mctx,      params.ubatch, params.cparams);
+    res &= can_reuse_kq_mask(host_attn_mask.raw, mctx_host, params.ubatch, params.cparams);
 
     return res;
 }
@@ -3612,6 +3667,34 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
 }
 
 llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
+    if (const auto * mctx_tiered = dynamic_cast<const llama_kv_cache_tiered_context *>(mctx)) {
+        GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE);
+
+        auto inp = std::make_unique<llm_graph_input_attn_kv_tiered>(hparams, cparams, mctx_tiered);
+
+        const auto * mctx_dev  = mctx_tiered->get_dev();
+        const auto * mctx_host = mctx_tiered->get_host();
+
+        // plain masks over the cells of each tier (no kv_rows)
+        inp->self_k_idxs = mctx_dev->build_input_k_idxs(ctx0, ubatch);
+        inp->self_v_idxs = mctx_dev->build_input_v_idxs(ctx0, ubatch);
+        inp->self_attn_mask.n_kv = mctx_dev->get_n_kv();
+        inp->self_attn_mask.raw  = build_attn_inp_kq_mask(ctx0, mctx_dev, ubatch, cparams);
+
+        inp->host_k_idxs = mctx_host->build_input_k_idxs(ctx0, ubatch);
+        inp->host_v_idxs = mctx_host->build_input_v_idxs(ctx0, ubatch);
+        inp->host_attn_mask.n_kv = mctx_host->get_n_kv();
+        inp->host_attn_mask.raw  = build_attn_inp_kq_mask(ctx0, mctx_host, ubatch, cparams);
+        ggml_set_name(inp->host_attn_mask.raw, "attn_inp_kq_mask_host");
+
+        inp->self_k_rot = mctx_dev->get_k_rot();
+        inp->self_v_rot = mctx_dev->get_v_rot();
+        inp->host_k_rot = mctx_host->get_k_rot();
+        inp->host_v_rot = mctx_host->get_v_rot();
+
+        return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
+    }
+
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
@@ -3650,6 +3733,10 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
             int       il) const {
+    if (auto * inp_tiered = dynamic_cast<llm_graph_input_attn_kv_tiered *>(inp)) {
+        return build_attn_tiered(inp_tiered, wo, wo_b, q_cur, k_cur, v_cur, kq_b, sinks, v_mla, kq_scale, il);
+    }
+
     build_attn_kfold(q_cur, k_cur, il);
 
     GGML_ASSERT(v_mla == nullptr);
@@ -3706,6 +3793,138 @@ ggml_tensor * llm_graph_context::build_attn(
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
     }
+
+    if (wo) {
+        cur = build_lora_mm(wo, cur);
+    }
+
+    if (wo_b) {
+        cur = ggml_add(ctx0, cur, wo_b);
+    }
+
+    return cur;
+}
+
+// flash attention over one tier with the log-sum-exp column: [n_embd_head_v + 1, n_head, n_tokens/n_stream, n_stream]
+static ggml_tensor * build_attn_fa_lse(
+        ggml_context * ctx0,
+        const llama_hparams & hparams,
+        ggml_tensor * q,
+        ggml_tensor * k,
+        ggml_tensor * v,
+        ggml_tensor * kq_mask,
+        float kq_scale) {
+    const int64_t n_stream = k->ne[3];
+
+    q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream, q->nb[1], q->nb[2], q->nb[2]*(q->ne[2]/n_stream), 0);
+
+    q = ggml_permute(ctx0, q, 0, 2, 1, 3);
+    k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+    v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+
+    if (k->type == GGML_TYPE_F32) {
+        k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+    }
+    if (v->type == GGML_TYPE_F32) {
+        v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+    }
+
+    ggml_tensor * cur = ggml_flash_attn_ext_lse(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+    ggml_prec_set_acc(cur, GGML_PREC_F32);
+
+    return cur;
+}
+
+// Tiered KV cache (docs/kv-tier.md). Each new K/V row goes to both tiers. The device tier attends to the positions
+// within n_recent of the query, the host tier to all others (see llama_kv_cache::set_input_attn_mask_tier). With
+// O_t, L_t the output and log-sum-exp of tier t, the full attention is
+//   O = (e^L_d O_d + e^L_h O_h) / (e^L_d + e^L_h) = O_h + sigmoid(L_d - L_h) (O_d - O_h)
+// L_d is finite (a query always sees itself in the device tier), L_h = -inf gives O = O_d.
+ggml_tensor * llm_graph_context::build_attn_tiered(
+        llm_graph_input_attn_kv_tiered * inp,
+        ggml_tensor * wo,
+        ggml_tensor * wo_b,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * kq_b,
+        ggml_tensor * sinks,
+        ggml_tensor * v_mla,
+              float   kq_scale,
+                int   il) const {
+    GGML_ASSERT(v_mla == nullptr && kq_b == nullptr && sinks == nullptr && "not supported by the tiered KV cache");
+    GGML_ASSERT(!cparams.training);
+    GGML_ASSERT(cparams.flash_attn);
+
+    build_attn_kfold(q_cur, k_cur, il);
+
+    const llama_kv_cache_context * mctx_dev  = inp->mctx;
+    const llama_kv_cache_context * mctx_host = inp->mctx_host;
+
+    GGML_ASSERT(!mctx_dev ->get_k_scale(il) && !mctx_dev ->get_v_scale(il));
+    GGML_ASSERT(!mctx_host->get_k_scale(il) && !mctx_host->get_v_scale(il));
+
+    // each tier has its own Hadamard rotation, present when its type is quantized
+    ggml_tensor * rot_k_d = inp->self_k_rot[il];
+    ggml_tensor * rot_v_d = inp->self_v_rot[il];
+    ggml_tensor * rot_k_h = inp->host_k_rot[il];
+    ggml_tensor * rot_v_h = inp->host_v_rot[il];
+
+    ggml_tensor * q_d = rot_k_d ? llama_mul_mat_hadamard(ctx0, q_cur, rot_k_d) : q_cur;
+    ggml_tensor * k_d = rot_k_d ? llama_mul_mat_hadamard(ctx0, k_cur, rot_k_d) : k_cur;
+    ggml_tensor * v_d = rot_v_d ? llama_mul_mat_hadamard(ctx0, v_cur, rot_v_d) : v_cur;
+
+    ggml_tensor * q_h = rot_k_h ? llama_mul_mat_hadamard(ctx0, q_cur, rot_k_h) : q_cur;
+    ggml_tensor * k_h = rot_k_h ? llama_mul_mat_hadamard(ctx0, k_cur, rot_k_h) : k_cur;
+    ggml_tensor * v_h = rot_v_h ? llama_mul_mat_hadamard(ctx0, v_cur, rot_v_h) : v_cur;
+
+    ggml_build_forward_expand(gf, q_d);
+    ggml_build_forward_expand(gf, v_d);
+    ggml_build_forward_expand(gf, k_d);
+
+    ggml_build_forward_expand(gf, mctx_dev ->cpy_k(ctx0, k_d, inp->self_k_idxs, il));
+    ggml_build_forward_expand(gf, mctx_dev ->cpy_v(ctx0, v_d, inp->self_v_idxs, il));
+    ggml_build_forward_expand(gf, mctx_host->cpy_k(ctx0, k_h, inp->host_k_idxs, il));
+    ggml_build_forward_expand(gf, mctx_host->cpy_v(ctx0, v_h, inp->host_v_idxs, il));
+
+    ggml_tensor * r_d = build_attn_fa_lse(ctx0, hparams, q_d, mctx_dev ->get_k(ctx0, il), mctx_dev ->get_v(ctx0, il),
+            inp->self_attn_mask.raw, kq_scale);
+    ggml_tensor * r_h = build_attn_fa_lse(ctx0, hparams, q_h, mctx_host->get_k(ctx0, il), mctx_host->get_v(ctx0, il),
+            inp->host_attn_mask.raw, kq_scale);
+    cb(r_d, "kqv_lse_dev",  il);
+    cb(r_h, "kqv_lse_host", il);
+
+    const int64_t DV = r_d->ne[0] - 1;
+    GGML_ASSERT(r_h->ne[0] == DV + 1);
+
+    // split each result into the output [DV, n_head, n_tps, n_stream] and its LSE [1, n_head, n_tps, n_stream]
+    auto split = [&](ggml_tensor * r, ggml_tensor * rot_v, ggml_tensor *& o, ggml_tensor *& l) {
+        o = ggml_view_4d(ctx0, r, DV, r->ne[1], r->ne[2], r->ne[3], r->nb[1], r->nb[2], r->nb[3], 0);
+        l = ggml_view_4d(ctx0, r, 1,  r->ne[1], r->ne[2], r->ne[3], r->nb[1], r->nb[2], r->nb[3], DV*ggml_element_size(r));
+        o = ggml_cont(ctx0, o);
+        l = ggml_cont(ctx0, l);
+        if (rot_v) {
+            o = llama_mul_mat_hadamard(ctx0, o, rot_v);
+        }
+    };
+
+    ggml_tensor * o_d;
+    ggml_tensor * l_d;
+    ggml_tensor * o_h;
+    ggml_tensor * l_h;
+    split(r_d, rot_v_d, o_d, l_d);
+    split(r_h, rot_v_h, o_h, l_h);
+
+    ggml_tensor * w_d = ggml_sigmoid(ctx0, ggml_sub(ctx0, l_d, l_h));
+    cb(w_d, "kqv_tier_w", il);
+
+    ggml_tensor * cur = ggml_add(ctx0, o_h, ggml_mul(ctx0, ggml_sub(ctx0, o_d, o_h), w_d));
+
+    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+    cb(cur, "kqv_out", il);
+
+    ggml_build_forward_expand(gf, cur);
 
     if (wo) {
         cur = build_lora_mm(wo, cur);

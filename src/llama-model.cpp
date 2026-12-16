@@ -10,6 +10,7 @@
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-tiered.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-msa.h"
@@ -3724,6 +3725,24 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     reuse,
                                     share);
                         }
+                    } else if (params.kv_tier_recent > 0) {
+                        GGML_ASSERT(!hparams.is_swa_any());
+
+                        res = new llama_kv_cache_tiered(
+                                *this,
+                                params.no_alloc,
+                                hparams,
+                                params.type_k,
+                                params.type_v,
+                                params.type_k_host,
+                                params.type_v_host,
+                                cparams.offload_kqv,
+                                cparams.kv_unified,
+                                cparams.n_ctx_seq,
+                                cparams.n_seq_max,
+                                cparams.n_ubatch,
+                                params.kv_tier_recent,
+                                filter);
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
 

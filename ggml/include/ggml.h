@@ -2349,6 +2349,27 @@ extern "C" {
             float                 max_bias,
             float                 logit_softcap);
 
+    // same as ggml_flash_attn_ext, but each output row also carries the log-sum-exp of its attention logits:
+    // result: [n_embd_v + 1, n_head, n_batch, ne3]
+    //   [0, n_embd_v)  the attention output, as ggml_flash_attn_ext
+    //   [n_embd_v]     log(sum_j exp(s_j)) over the unmasked keys j (incl. sinks), -INFINITY if every key is masked;
+    //                  s_j is the scaled (and soft-capped) logit plus the mask value
+    // Two such results over disjoint key sets merge exactly: O = O_b + sigmoid(L_a - L_b)*(O_a - O_b).
+    // Only the CPU backend implements it so far (ggml_backend_dev_supports_op refuses it on other devices).
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_lse(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            float                 scale,
+            float                 max_bias,
+            float                 logit_softcap);
+
+    // true if a is a GGML_OP_FLASH_ATTN_EXT made by ggml_flash_attn_ext_lse
+    GGML_API bool ggml_flash_attn_ext_has_lse(
+            const struct ggml_tensor * a);
+
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 

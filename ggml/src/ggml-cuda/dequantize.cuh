@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 #include "common-float.cuh"
+#include "common-math.cuh"
 #include "convert.cuh"
 
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
@@ -72,6 +73,23 @@ static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const in
 
     v.x = (v.x - 8.0f) * d;
     v.y = (v.y - 8.0f) * d;
+}
+
+// NVFP4 for the generic dequantize kernels (qk = QK_NVFP4, qr = 2): iqs in [0, 32) gives the values
+// iqs and iqs + 32 of the block; inside a 16-value sub-block, byte j holds the values j and j + 8.
+static __device__ __forceinline__ float dequantize_nvfp4_one(const block_nvfp4 * x, const int e) {
+    const int s = e / QK_NVFP4_SUB;
+    const int w = e % QK_NVFP4_SUB;
+    const uint8_t q = x->qs[s*(QK_NVFP4_SUB/2) + w % (QK_NVFP4_SUB/2)];
+    const int nib = w < QK_NVFP4_SUB/2 ? (q & 0x0F) : (q >> 4);
+    return kvalues_mxfp4[nib] * ggml_cuda_ue4m3_to_fp32(x->d[s]);
+}
+
+static __device__ __forceinline__ void dequantize_nvfp4(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_nvfp4 * x = (const block_nvfp4 *) vx + ib;
+
+    v.x = dequantize_nvfp4_one(x, iqs);
+    v.y = dequantize_nvfp4_one(x, iqs + QK_NVFP4/2);
 }
 
 static __device__ __forceinline__ void dequantize_q4_1(const void * vx, const int64_t ib, const int iqs, float2 & v){

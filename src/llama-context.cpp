@@ -8,6 +8,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache-tiered.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -571,9 +572,16 @@ llama_context::llama_context(
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
+            /*.kv_tier_recent =*/ params.kv_tier_recent,
+            /*.type_k_host    =*/ params.type_k_host,
+            /*.type_v_host    =*/ params.type_v_host,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        if (params.kv_tier_recent > 0 && !dynamic_cast<llama_kv_cache_tiered *>(memory.get())) {
+            throw std::runtime_error("the tiered KV cache (kv_tier_recent > 0) supports only models with a plain attention KV cache");
+        }
 
         // [TAG_KV_ZERO_FREED] freeing cells zeroes them from the host; wait for our graphs first
         memory_sync = std::make_shared<std::function<void()>>([this]() { synchronize(); });
@@ -4953,6 +4961,9 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.kv_tier_recent              =*/ 0,
+        /*.type_k_host                 =*/ GGML_TYPE_Q4_0,
+        /*.type_v_host                 =*/ GGML_TYPE_Q4_0,
     };
 
     return result;
@@ -5033,6 +5044,33 @@ llama_context * llama_init_from_model(
                 ggml_backend_tensor_get(scale, &value, 0, sizeof(value));
                 if (!std::isfinite(value) || value == 0.0f) {
                     LLAMA_LOG_ERROR("%s: FP8 cache scale '%s' must be finite and nonzero\n", __func__, ggml_get_name(scale));
+                    return nullptr;
+                }
+            }
+        }
+    }
+
+    if (params.kv_tier_recent > 0 && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for the tiered KV cache\n", __func__);
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+            LLAMA_LOG_ERROR("%s: the tiered KV cache requires flash_attn to be enabled\n", __func__);
+            return nullptr;
+        }
+    }
+
+    if (params.kv_tier_recent > 0) {
+        for (const ggml_type t : { params.type_k_host, params.type_v_host }) {
+            if (!ggml_is_quantized(t)) {
+                continue;
+            }
+            const uint32_t blck_size = ggml_blck_size(t);
+            for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+                if (model->hparams.n_embd_head_k(il) % blck_size != 0 || model->hparams.n_embd_head_v(il) % blck_size != 0) {
+                    LLAMA_LOG_ERROR("%s: host KV type %s with block size %u does not divide the head size of layer %u\n",
+                        __func__, ggml_type_name(t), blck_size, il);
                     return nullptr;
                 }
             }

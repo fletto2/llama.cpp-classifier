@@ -636,6 +636,11 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    // tiered KV cache: the most recent kv_tier_window positions stay in the main cache, all of them in host memory
+    uint32_t  kv_tier_window   = 0;              // 0 = disabled
+    ggml_type cache_type_k_host = GGML_TYPE_Q4_0; // host tier type for K
+    ggml_type cache_type_v_host = GGML_TYPE_Q4_0; // host tier type for V
+
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
     std::string ffn_sparse;         // side GGUF of fsp.* tensors: per-token sparse FFN (llama_set_ffn_sparse)
