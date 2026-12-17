@@ -116,6 +116,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_sensenova_u1(params);
         case LLM_ARCH_QWEN3:
             return new llama_model_qwen3(params);
+        case LLM_ARCH_AION:
+            return new llama_model_aion(params);
         case LLM_ARCH_FLINT:
             return new llama_model_flint(params);
         case LLM_ARCH_QWEN3MOE:
@@ -1495,6 +1497,9 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    // bytes of the tensors that are read on demand from the mapped file
+    size_t lazy_size = 0;
+
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
@@ -2088,6 +2093,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // skip contexts without tensors
         if (ggml_get_first_tensor(ctx) == nullptr) {
             continue;
+        }
+
+        if (ctx_key.lazy) {
+            pimpl->lazy_size += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
         }
 
         // check if it is possible to use buffer_from_host_ptr with this buffer type
@@ -2781,6 +2790,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
         }
     }
     return ret;
+}
+
+size_t llama_model::lazy_size() const {
+    return pimpl->lazy_size;
 }
 
 uint64_t llama_model::n_elements() const {
@@ -4108,6 +4121,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_DREAM:
         case LLM_ARCH_QWEN2MOE:
         case LLM_ARCH_QWEN3:
+        case LLM_ARCH_AION:
         case LLM_ARCH_VLLM_DECISION2:
         case LLM_ARCH_FLINT:
         case LLM_ARCH_QWEN3MOE:
@@ -4373,6 +4387,10 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
+}
+
+size_t llama_model_lazy_size(const struct llama_model * model) {
+    return model->lazy_size();
 }
 
 int32_t llama_model_n_devices(const struct llama_model * model) {
