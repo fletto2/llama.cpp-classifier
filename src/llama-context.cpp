@@ -2819,6 +2819,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // fork: a batch that runs as several ubatches hints all its host-side table rows up front (model.prefetch_batch)
+    if (balloc->get_n_tokens() > cparams.n_ubatch) {
+        model.prefetch_batch(balloc->get_batch());
+    }
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 

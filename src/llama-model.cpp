@@ -2231,6 +2231,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    // fork: warm the head of a lazily mapped PLE table. A table stored hot rows first (<arch>.ple.cut_pos) holds the rows
+    // that take most lookups in its first MiB, so reading that prefix ahead (asynchronous MADV_WILLNEED) spares the first
+    // requests most of their page faults. LLAMA_ARG_PLE_WARM = MiB from the table start (0 = off); default 600 with
+    // cut_pos (~90% of counted hits on the q2half table; first request after a cold start 1.5x faster, 64 MiB 1.1x), 0 without.
+    if (per_layer_tok_embd && can_prefetch.count(per_layer_tok_embd) && per_layer_tok_embd->data &&
+        per_layer_tok_embd->buffer && ggml_backend_buffer_is_host(per_layer_tok_embd->buffer)) {
+        double warm_mib = ple_cut_pos.empty() ? 0.0 : 600.0;
+        if (const char * e = getenv("LLAMA_ARG_PLE_WARM")) {
+            warm_mib = atof(e);
+        }
+        if (warm_mib > 0) {
+            const size_t bytes = std::min((size_t) (warm_mib * 1024.0 * 1024.0), ggml_nbytes(per_layer_tok_embd));
+            llama_prefetch({ { per_layer_tok_embd->data, bytes } });
+            LLAMA_LOG_INFO("%s: warming the first %.1f MiB of '%s' (%s)\n", __func__, bytes / 1024.0 / 1024.0,
+                    per_layer_tok_embd->name, ple_cut_pos.empty() ? "id order" : "hot rows first");
+        }
+    }
+
     load_tensors_hadamard();
 
     return true;

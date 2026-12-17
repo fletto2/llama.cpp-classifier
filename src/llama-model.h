@@ -949,6 +949,14 @@ struct llama_model {
     // a domain-cut PLE table (qwen4exp): the original row ids kept, sorted; table row i holds kept row ple_cut_rows[i],
     // and rows K + h*V + t hold head h's fallback for a lookup whose last token is t (V = ple_cut_fallback_vocab)
     std::vector<uint32_t> ple_cut_rows;
+    // optional storage order of the kept rows (hot rows first, so a lazily mapped table touches fewer pages): kept row
+    // ple_cut_rows[i] is stored at table row ple_cut_pos[i]; empty = stored in id order (row i)
+    std::vector<uint32_t> ple_cut_pos;
+    // bucket index over ple_cut_rows, built at load: kept rows with (row >> ple_cut_shift) == b are
+    // ple_cut_rows[ple_cut_bucket[b] .. ple_cut_bucket[b+1]); 2^20 buckets (4 MiB), ~60 rows each, so a lookup is one index
+    // read plus a short local search instead of a binary search over the whole array
+    std::vector<uint32_t> ple_cut_bucket;
+    uint32_t ple_cut_shift = 0;
     uint32_t ple_cut_fallback_vocab           = 0;
 
     // limite value embeddings
@@ -1121,6 +1129,10 @@ struct llama_model {
 
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
+
+    // fork: before the first ubatch of a batch runs, hint the pages of host-side tables the whole batch will read
+    // (look-ahead prefetch; the per-ubatch prefetch in set_input has no lead time). No-op by default.
+    virtual void prefetch_batch(const llama_batch & /*batch*/) const {}
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 

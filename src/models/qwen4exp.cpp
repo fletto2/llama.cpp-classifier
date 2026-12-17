@@ -156,6 +156,42 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
             if (!std::is_sorted(ple_cut_rows.begin(), ple_cut_rows.end())) {
                 throw std::runtime_error("PLE cut rows must be sorted");
             }
+            // optional: the kept rows stored in another order (a permutation of 0..K-1)
+            ml.get_arr(LLM_KV_PLE_CUT_POS, ple_cut_pos, false);
+            if (!ple_cut_pos.empty()) {
+                const size_t K = ple_cut_rows.size();
+                if (ple_cut_pos.size() != K) {
+                    throw std::runtime_error("PLE cut_pos must have one entry per kept row");
+                }
+                std::vector<bool> seen(K, false);
+                for (const uint32_t p : ple_cut_pos) {
+                    if (p >= K || seen[p]) {
+                        throw std::runtime_error("PLE cut_pos must be a permutation of the kept rows");
+                    }
+                    seen[p] = true;
+                }
+            }
+            // bucket index (see llama-model.h): shift so the largest kept row falls in the last of 2^20 buckets
+            if (!ple_cut_rows.empty()) {
+                const int64_t t_ix = ggml_time_us();
+                constexpr uint32_t NB = 1u << 20;
+                const uint32_t last = ple_cut_rows.back();
+                uint32_t shift = 0;
+                while ((last >> shift) >= NB) {
+                    ++shift;
+                }
+                ple_cut_shift = shift;
+                ple_cut_bucket.assign(NB + 1, (uint32_t) ple_cut_rows.size());
+                size_t i = 0;
+                for (uint32_t b = 0; b < NB; ++b) {
+                    while (i < ple_cut_rows.size() && (ple_cut_rows[i] >> shift) < b) {
+                        ++i;
+                    }
+                    ple_cut_bucket[b] = (uint32_t) i;
+                }
+                LLAMA_LOG_INFO("%s: PLE cut index: %u buckets, shift %u, built in %.1f ms\n", __func__, NB, shift,
+                        (ggml_time_us() - t_ix) / 1000.0);
+            }
         }
     }
 
@@ -388,6 +424,85 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     }
 
     return ggml_scale(ctx, acc, 1.0f / (float) hc);
+}
+
+// Table row of PLE head h_i for an n-gram context ctx[0..n-1] (ctx[0] = the token, ctx[s] = s positions back, EOS-padded):
+// the original row id hashed from the context, then, for a cut table, its stored row (cut_pos) or the head's fallback row
+// for the last token. Shared by the lookup (set_input) and the look-ahead prefetch, so the two cannot drift apart.
+static int32_t ple_table_row(const llama_model & model, const llama_hparams & hp, const int64_t * ctx, int64_t n, int64_t h_i) {
+    uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
+    for (int64_t j = 1; j < n; ++j) {
+        mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
+    }
+    const uint32_t row = (uint32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
+    const uint32_t cut_v = model.ple_cut_fallback_vocab;
+    if (cut_v == 0) {
+        return (int32_t) row;
+    }
+    // kept row -> its position in the cut table; otherwise the fallback for (head, last token)
+    const auto & cut_rows = model.ple_cut_rows;
+    const auto & cut_pos  = model.ple_cut_pos;
+    auto lo = cut_rows.begin(), hi = cut_rows.end();
+    if (!model.ple_cut_bucket.empty()) {
+        const size_t b = row >> model.ple_cut_shift;
+        if (b + 1 < model.ple_cut_bucket.size()) {
+            lo = cut_rows.begin() + model.ple_cut_bucket[b];
+            hi = cut_rows.begin() + model.ple_cut_bucket[b + 1];
+        } else {
+            lo = hi;   // above the largest kept row
+        }
+    }
+    auto it = std::lower_bound(lo, hi, row);
+    if (it == hi) {
+        it = cut_rows.end();   // not in its bucket: not kept (keeps the found test below unchanged)
+    }
+    const uint32_t t = (uint32_t) ctx[0] < cut_v ? (uint32_t) ctx[0] : (uint32_t) hp.ple_eos_token_id;
+    return (it != cut_rows.end() && *it == row)
+        ? (int32_t) (cut_pos.empty() ? (size_t) (it - cut_rows.begin()) : cut_pos[it - cut_rows.begin()])
+        : (int32_t) (cut_rows.size() + (size_t) h_i * cut_v + t);
+}
+
+// Look-ahead prefetch: the table rows every token of the batch will read, hinted before the first ubatch runs, so a long
+// prompt's page faults overlap instead of waiting ubatch by ubatch. Predecessors come from the batch itself: the first
+// n-1 tokens of a sequence that continues a cached one get EOS-padded contexts here, so a few hints may miss (a hint,
+// never a lookup: set_input still computes every row exactly).
+void llama_model_qwen4exp::prefetch_batch(const llama_batch & batch) const {
+    ggml_tensor * ple = per_layer_tok_embd;
+    if (!ple || !can_prefetch.count(ple) || !batch.token || batch.n_tokens <= 0) {
+        return;
+    }
+    const auto &  hp       = hparams;
+    const int64_t n_gram   = hp.ple_ngram_size;
+    const int64_t per_gram = hp.ple_heads_per_ngram;
+    const int64_t eos      = hp.ple_eos_token_id;
+    if (n_gram < 2 || per_gram <= 0) {
+        return;
+    }
+    std::map<llama_seq_id, std::vector<llama_token>> hist;
+    std::vector<int32_t> rows;
+    rows.reserve((size_t) batch.n_tokens * (size_t) hp.ple_n_heads);
+    std::vector<int64_t> ctx(n_gram);
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        const llama_seq_id s = (batch.n_seq_id && batch.seq_id && batch.n_seq_id[i] > 0) ? batch.seq_id[i][0] : 0;
+        auto & h = hist[s];
+        ctx[0] = batch.token[i];
+        bool cut = false;
+        for (int64_t k = 1; k < n_gram; ++k) {
+            const llama_token t = (cut || (int64_t) h.size() < k) ? LLAMA_TOKEN_NULL : h[h.size() - k];
+            cut = cut || t < 0 || t == eos;
+            ctx[k] = cut ? eos : t;
+        }
+        h.push_back(batch.token[i]);
+        if ((int64_t) h.size() > n_gram - 1) {
+            h.erase(h.begin());
+        }
+        for (int64_t n = 2; n <= n_gram; ++n) {
+            for (int64_t g = 0; g < per_gram; ++g) {
+                rows.push_back(ple_table_row(*this, hp, ctx.data(), n, (n - 2) * per_gram + g));
+            }
+        }
+    }
+    llama_prefetch_rows(ple, rows.data(), rows.size());
 }
 
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
@@ -1735,8 +1850,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_prev   = n_gram - 1;
 
     std::vector<int32_t> idx(n_heads * n_tokens);
-    const auto &   cut_rows = model.ple_cut_rows;
-    const uint32_t cut_v = model.ple_cut_fallback_vocab;
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         // the preceding tokens would be ambiguous, see get_prev_tokens()
@@ -1775,24 +1888,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
 
         for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
             const int64_t base = (n - 2) * per_gram;
             for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                const uint32_t row = (uint32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-                if (cut_v == 0) {
-                    idx[i * n_heads + h_i] = (int32_t) row;
-                } else {
-                    // kept row -> its position in the cut table; otherwise the fallback for (head, last token)
-                    const auto it = std::lower_bound(cut_rows.begin(), cut_rows.end(), row);
-                    const uint32_t t = (uint32_t) ctx[0] < cut_v ? (uint32_t) ctx[0] : (uint32_t) eos;
-                    idx[i * n_heads + h_i] = (it != cut_rows.end() && *it == row)
-                        ? (int32_t) (it - cut_rows.begin())
-                        : (int32_t) (cut_rows.size() + (size_t) h_i * cut_v + t);
-                }
+                idx[i * n_heads + base + g] = ple_table_row(model, hparams, ctx.data(), n, base + g);
             }
         }
     }

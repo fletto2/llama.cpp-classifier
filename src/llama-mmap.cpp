@@ -1126,11 +1126,17 @@ void llama_prefetch(llama_memory_ranges mr) {
                 llama_format_win_err(GetLastError()).c_str());
     }
 #else
+    // fork: Linux reads at most one readahead window (max of the device's read_ahead_kb and max_sectors_kb) per
+    // MADV_WILLNEED call on a file mapping and silently drops the rest (a 600 MiB call read 8 MiB), so large ranges are
+    // issued in 128 KiB pieces, the smallest such window in common use. The calls only queue reads.
+    constexpr size_t WILLNEED_CHUNK = 128u << 10;
     for (const auto & range : mr) {
         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
-        if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
-            LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
-            return;
+        for (size_t off = 0; off < range.size; off += WILLNEED_CHUNK) {
+            if (madvise((char *) const_cast<void *>(range.addr) + off, std::min(WILLNEED_CHUNK, range.size - off), MADV_WILLNEED) != 0) {
+                LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
+                return;
+            }
         }
     }
 #endif
