@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 #include <memory>
+#include <unordered_map>
 
 // pre-tokenization types
 enum llama_vocab_pre_type {
@@ -214,6 +215,12 @@ struct llama_vocab {
 
     // use cached data
     const std::string & token_to_piece(llama_token token) const;
+
+    // input-only merged tokens (wllm): merged id -> its pieces. tokenize() replaces each run of pieces with the merged
+    // id (greedy, longest first) and token_to_piece() spells a merged id as its pieces; the merged ids are never
+    // produced at the output (llm_graph_context::build_logits masks them)
+    void set_input_merges(const std::unordered_map<llama_token, std::vector<llama_token>> & merges);
+    const std::vector<llama_token> & input_merged_ids() const;
 
     int32_t detokenize(
             const llama_token * tokens,

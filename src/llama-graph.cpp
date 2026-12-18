@@ -5081,6 +5081,20 @@ void llm_graph_context::build_pooling(
     ggml_build_forward_expand(gf, cur);
 }
 
+// input-only merged tokens (llama_vocab::set_input_merges): their logits are set to -inf
+class llm_graph_input_logit_mask : public llm_graph_input_i {
+public:
+    llm_graph_input_logit_mask(const std::vector<llama_token> & ids) : ids(ids) {}
+    void set_input(const llama_ubatch *) override {
+        std::vector<int64_t> v(ids.begin(), ids.end());
+        ggml_backend_tensor_set(rows, v.data(), 0, v.size()*sizeof(int64_t));
+    }
+    bool can_reuse(const llm_graph_params &) override { return true; }
+
+    ggml_tensor * rows = nullptr; // I64 [n_ids]
+    const std::vector<llama_token> & ids;
+};
+
 void llm_graph_context::build_logits() const {
     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
     // the dense modules mark an embedding model: its outputs are the projected rows, see build_dense_out()
@@ -5104,6 +5118,27 @@ void llm_graph_context::build_logits() const {
                 ggml_reshape_3d(ctx0, model.output_rows, k, 1, 1));
         res->t_logits = ggml_reshape_2d(ctx0, full, n_voc, n_out);                  // [n_vocab, n_out]
         ggml_set_name(res->t_logits, "result_output_rows");
+    }
+
+    // merged input tokens are never written: -inf on their rows
+    if (res->t_logits != nullptr && !model.vocab.input_merged_ids().empty() &&
+            res->t_logits->ne[0] == (int64_t) model.vocab.n_tokens()) {
+        const auto &  ids   = model.vocab.input_merged_ids();
+        const int64_t n_ids = (int64_t) ids.size();
+        const int64_t n_voc = res->t_logits->ne[0];
+        const int64_t n_out = res->t_logits->ne[1];
+
+        auto inp = std::make_unique<llm_graph_input_logit_mask>(ids);
+        inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_ids);
+        ggml_set_input(inp->rows);
+        ggml_tensor * rows = inp->rows;
+        res->add_input(std::move(inp));
+
+        ggml_tensor * neg = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_ids, n_out), -INFINITY);
+        ggml_tensor * full = ggml_set_rows(ctx0, ggml_reshape_3d(ctx0, ggml_is_contiguous(res->t_logits) ? res->t_logits : ggml_cont(ctx0, res->t_logits), 1, n_voc, n_out),
+                neg, ggml_reshape_3d(ctx0, rows, n_ids, 1, 1));
+        res->t_logits = ggml_reshape_2d(ctx0, full, n_voc, n_out);
+        ggml_set_name(res->t_logits, "result_output_masked");
     }
 
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here

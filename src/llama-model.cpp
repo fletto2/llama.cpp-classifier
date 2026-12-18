@@ -1854,6 +1854,11 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
     const auto kv = LLM_KV(arch);
 
     vocab.load(ml, kv);
+
+    load_input_merges(ml);
+    if (const auto * m = input_merges(); m && !m->empty()) {
+        vocab.set_input_merges(*m);
+    }
 }
 
 void llama_model_base::load_prec_policy(llama_model_loader & ml) {

@@ -2192,6 +2192,10 @@ struct llama_vocab::impl {
 
     std::vector<llama_token> cache_special_tokens;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
+
+    // input merges: first piece -> (pieces, merged id), longest first
+    std::unordered_map<llama_token, std::vector<std::pair<std::vector<llama_token>, llama_token>>> merge_first;
+    std::vector<llama_token> merged_ids;
     using bpe_rank_key = std::pair<std::string_view, std::string_view>;
     struct pair_hash {
         size_t operator()(const bpe_rank_key & p) const {
@@ -4726,7 +4730,63 @@ std::vector<llama_token> llama_vocab::tokenize(
         const std::string & raw_text,
         bool add_special,
         bool parse_special) const {
-    return pimpl->tokenize(raw_text, add_special, parse_special);
+    std::vector<llama_token> res = pimpl->tokenize(raw_text, add_special, parse_special);
+    if (pimpl->merge_first.empty()) {
+        return res;
+    }
+    std::vector<llama_token> out;
+    out.reserve(res.size());
+    for (size_t i = 0; i < res.size(); ) {
+        llama_token rep = LLAMA_TOKEN_NULL;
+        size_t      len = 1;
+        const auto it = pimpl->merge_first.find(res[i]);
+        if (it != pimpl->merge_first.end()) {
+            for (const auto & [pcs, id] : it->second) {
+                if (i + pcs.size() <= res.size() && std::equal(pcs.begin(), pcs.end(), res.begin() + i)) {
+                    rep = id;
+                    len = pcs.size();
+                    break;
+                }
+            }
+        }
+        out.push_back(rep != LLAMA_TOKEN_NULL ? rep : res[i]);
+        i += len;
+    }
+    return out;
+}
+
+void llama_vocab::set_input_merges(const std::unordered_map<llama_token, std::vector<llama_token>> & merges) {
+    auto & p = *pimpl;
+    p.merge_first.clear();
+    p.merged_ids.clear();
+    const llama_token n = (llama_token) p.id_to_token.size();
+    for (const auto & [id, pcs] : merges) {
+        if (id < 0 || id >= n) {
+            throw std::runtime_error(format("input merge: merged id %d out of range", id));
+        }
+        std::string text;
+        for (llama_token t : pcs) {
+            if (t < 0 || t >= n) {
+                throw std::runtime_error(format("input merge: piece %d of %d out of range", t, id));
+            }
+            if (p.token_get_attr(t) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_USER_DEFINED)) {
+                throw std::runtime_error(format("input merge: piece %d of %d is a special token", t, id));
+            }
+            text += p.cache_token_to_piece.at(t);
+        }
+        p.merge_first[pcs[0]].emplace_back(pcs, id);
+        p.merged_ids.push_back(id);
+        p.cache_token_to_piece.at(id) = text;
+    }
+    for (auto & [first, lst] : p.merge_first) {
+        std::stable_sort(lst.begin(), lst.end(), [](const auto & a, const auto & b) { return a.first.size() > b.first.size(); });
+    }
+    std::sort(p.merged_ids.begin(), p.merged_ids.end());
+    LLAMA_LOG_INFO("%s: %zu input merges\n", __func__, p.merged_ids.size());
+}
+
+const std::vector<llama_token> & llama_vocab::input_merged_ids() const {
+    return pimpl->merged_ids;
 }
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {

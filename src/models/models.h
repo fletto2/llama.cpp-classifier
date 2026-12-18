@@ -3185,6 +3185,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     // fed the piece stream, so the table and the conv see what they were trained on.
     std::unordered_map<llama_token, std::vector<llama_token>> ple_merge;
 
+    const std::unordered_map<llama_token, std::vector<llama_token>> * input_merges() const override { return &ple_merge; }
+    void load_input_merges(llama_model_loader & ml) override;
+
     // pieces of a token: the map entry, or the token itself
     const llama_token * ple_pieces(llama_token t, int64_t & n) const {
         const auto it = t >= 0 && !ple_merge.empty() ? ple_merge.find(t) : ple_merge.end();

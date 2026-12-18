@@ -152,68 +152,6 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
             hparams.ple_head_vocab_sizes[h] = (uint32_t) head_vocab_sizes[h];
         }
 
-        // merged input tokens (optional): ple.merge_tokens[i] stands for pieces [offsets[i], offsets[i+1]) of ple.merge_pieces;
-        // LLAMA_PLE_MERGE_MAP=<file> replaces them with a text map, one "merged piece piece ..." line per token
-        ple_merge.clear();
-        std::vector<uint32_t> m_tok, m_off, m_pcs;
-        if (const char * path = getenv("LLAMA_PLE_MERGE_MAP"); path && *path) {
-            std::ifstream f(path);
-            if (!f) {
-                throw std::runtime_error(format("LLAMA_PLE_MERGE_MAP: cannot open %s", path));
-            }
-            m_off.push_back(0);
-            for (std::string line; std::getline(f, line); ) {
-                std::istringstream ls(line);
-                std::vector<long long> v;
-                for (long long x; ls >> x; ) {
-                    v.push_back(x);
-                }
-                if (v.empty()) {
-                    continue;
-                }
-                for (long long x : v) {
-                    if (x < 0 || x > INT32_MAX) {
-                        throw std::runtime_error(format("LLAMA_PLE_MERGE_MAP: token id %lld out of range", x));
-                    }
-                }
-                m_tok.push_back((uint32_t) v[0]);
-                for (size_t k = 1; k < v.size(); ++k) {
-                    m_pcs.push_back((uint32_t) v[k]);
-                }
-                m_off.push_back((uint32_t) m_pcs.size());
-            }
-            LLAMA_LOG_INFO("%s: PLE merge map from %s\n", __func__, path);
-        } else if (ml.get_arr(LLM_KV_PLE_MERGE_TOKENS, m_tok, false)) {
-            ml.get_arr(LLM_KV_PLE_MERGE_OFFSETS, m_off);
-            ml.get_arr(LLM_KV_PLE_MERGE_PIECES,  m_pcs);
-        }
-        if (!m_tok.empty()) {
-            if (m_off.size() != m_tok.size() + 1 || m_off[0] != 0 || m_off.back() != m_pcs.size()) {
-                throw std::runtime_error("PLE merge map: offsets do not match the tokens and pieces");
-            }
-            for (size_t i = 0; i < m_tok.size(); ++i) {
-                if (m_off[i + 1] < m_off[i] + 2) {
-                    throw std::runtime_error(format("PLE merge map: token %u needs at least 2 pieces", m_tok[i]));
-                }
-                std::vector<llama_token> pcs(m_pcs.begin() + m_off[i], m_pcs.begin() + m_off[i + 1]);
-                for (llama_token t : pcs) {
-                    if (t == (llama_token) hparams.ple_eos_token_id) {
-                        throw std::runtime_error(format("PLE merge map: token %u contains the EOS token", m_tok[i]));
-                    }
-                }
-                if (!ple_merge.emplace((llama_token) m_tok[i], std::move(pcs)).second) {
-                    throw std::runtime_error(format("PLE merge map: token %u listed twice", m_tok[i]));
-                }
-            }
-            for (const auto & [tok, pcs] : ple_merge) {
-                for (llama_token t : pcs) {
-                    if (ple_merge.count(t)) {
-                        throw std::runtime_error(format("PLE merge map: token %d has merged piece %d", tok, t));
-                    }
-                }
-            }
-            LLAMA_LOG_INFO("%s: PLE merge map: %zu merged tokens, %zu pieces\n", __func__, ple_merge.size(), m_pcs.size());
-        }
 
         // optional domain cut: a sorted list of the kept original rows plus a per-(head, last token) fallback block
         ml.get_key(LLM_KV_PLE_CUT_FALLBACK_VOCAB, ple_cut_fallback_vocab, false);
@@ -532,6 +470,75 @@ static int32_t ple_table_row(const llama_model & model, const llama_hparams & hp
 // prompt's page faults overlap instead of waiting ubatch by ubatch. Predecessors come from the batch itself: the first
 // n-1 tokens of a sequence that continues a cached one get EOS-padded contexts here, so a few hints may miss (a hint,
 // never a lookup: set_input still computes every row exactly).
+// merged input tokens; runs from load_vocab, so vocab-only loads (tokenizers) see the map too
+void llama_model_qwen4exp::load_input_merges(llama_model_loader & ml) {
+    uint32_t eos_u = 0;
+    ml.get_key(LLM_KV_PLE_EOS_TOKEN_ID, eos_u, false);
+    const llama_token eos = eos_u ? (llama_token) eos_u : LLAMA_TOKEN_NULL;
+    // merged input tokens (optional): ple.merge_tokens[i] stands for pieces [offsets[i], offsets[i+1]) of ple.merge_pieces;
+    // LLAMA_PLE_MERGE_MAP=<file> replaces them with a text map, one "merged piece piece ..." line per token
+    ple_merge.clear();
+    std::vector<uint32_t> m_tok, m_off, m_pcs;
+    if (const char * path = getenv("LLAMA_PLE_MERGE_MAP"); path && *path) {
+        std::ifstream f(path);
+        if (!f) {
+            throw std::runtime_error(format("LLAMA_PLE_MERGE_MAP: cannot open %s", path));
+        }
+        m_off.push_back(0);
+        for (std::string line; std::getline(f, line); ) {
+            std::istringstream ls(line);
+            std::vector<long long> v;
+            for (long long x; ls >> x; ) {
+                v.push_back(x);
+            }
+            if (v.empty()) {
+                continue;
+            }
+            for (long long x : v) {
+                if (x < 0 || x > INT32_MAX) {
+                    throw std::runtime_error(format("LLAMA_PLE_MERGE_MAP: token id %lld out of range", x));
+                }
+            }
+            m_tok.push_back((uint32_t) v[0]);
+            for (size_t k = 1; k < v.size(); ++k) {
+                m_pcs.push_back((uint32_t) v[k]);
+            }
+            m_off.push_back((uint32_t) m_pcs.size());
+        }
+        LLAMA_LOG_INFO("%s: PLE merge map from %s\n", __func__, path);
+    } else if (ml.get_arr(LLM_KV_PLE_MERGE_TOKENS, m_tok, false)) {
+        ml.get_arr(LLM_KV_PLE_MERGE_OFFSETS, m_off);
+        ml.get_arr(LLM_KV_PLE_MERGE_PIECES,  m_pcs);
+    }
+    if (!m_tok.empty()) {
+        if (m_off.size() != m_tok.size() + 1 || m_off[0] != 0 || m_off.back() != m_pcs.size()) {
+            throw std::runtime_error("PLE merge map: offsets do not match the tokens and pieces");
+        }
+        for (size_t i = 0; i < m_tok.size(); ++i) {
+            if (m_off[i + 1] < m_off[i] + 2) {
+                throw std::runtime_error(format("PLE merge map: token %u needs at least 2 pieces", m_tok[i]));
+            }
+            std::vector<llama_token> pcs(m_pcs.begin() + m_off[i], m_pcs.begin() + m_off[i + 1]);
+            for (llama_token t : pcs) {
+                if (t == eos) {
+                    throw std::runtime_error(format("PLE merge map: token %u contains the EOS token", m_tok[i]));
+                }
+            }
+            if (!ple_merge.emplace((llama_token) m_tok[i], std::move(pcs)).second) {
+                throw std::runtime_error(format("PLE merge map: token %u listed twice", m_tok[i]));
+            }
+        }
+        for (const auto & [tok, pcs] : ple_merge) {
+            for (llama_token t : pcs) {
+                if (ple_merge.count(t)) {
+                    throw std::runtime_error(format("PLE merge map: token %d has merged piece %d", tok, t));
+                }
+            }
+        }
+        LLAMA_LOG_INFO("%s: PLE merge map: %zu merged tokens, %zu pieces\n", __func__, ple_merge.size(), m_pcs.size());
+    }
+}
+
 int64_t llama_model_qwen4exp::ple_conv_cols(const llama_ubatch & ubatch, const llama_cparams & cparams) const {
     const int64_t n_tokens = ubatch.n_tokens;
     if (ple_merge.empty() || !ubatch.token) {
@@ -580,20 +587,26 @@ void llama_model_qwen4exp::prefetch_batch(const llama_batch & batch) const {
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
         const llama_seq_id s = (batch.n_seq_id && batch.seq_id && batch.n_seq_id[i] > 0) ? batch.seq_id[i][0] : 0;
         auto & h = hist[s];
-        ctx[0] = batch.token[i];
-        bool cut = false;
-        for (int64_t k = 1; k < n_gram; ++k) {
-            const llama_token t = (cut || (int64_t) h.size() < k) ? LLAMA_TOKEN_NULL : h[h.size() - k];
-            cut = cut || t < 0 || t == eos;
-            ctx[k] = cut ? eos : t;
-        }
-        h.push_back(batch.token[i]);
-        if ((int64_t) h.size() > n_gram - 1) {
-            h.erase(h.begin());
-        }
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            for (int64_t g = 0; g < per_gram; ++g) {
-                rows.push_back(ple_table_row(*this, hp, ctx.data(), n, (n - 2) * per_gram + g));
+        // a merged token hashes as its pieces (set_input), so hint every piece's rows
+        int64_t np = 1;
+        const llama_token * pp = ple_pieces(batch.token[i], np);
+        for (int64_t j = 0; j < np; ++j) {
+            const llama_token tok = pp ? pp[j] : batch.token[i];
+            ctx[0] = tok;
+            bool cut = false;
+            for (int64_t k = 1; k < n_gram; ++k) {
+                const llama_token t = (cut || (int64_t) h.size() < k) ? LLAMA_TOKEN_NULL : h[h.size() - k];
+                cut = cut || t < 0 || t == eos;
+                ctx[k] = cut ? eos : t;
+            }
+            h.push_back(tok);
+            if ((int64_t) h.size() > n_gram - 1) {
+                h.erase(h.begin());
+            }
+            for (int64_t n = 2; n <= n_gram; ++n) {
+                for (int64_t g = 0; g < per_gram; ++g) {
+                    rows.push_back(ple_table_row(*this, hp, ctx.data(), n, (n - 2) * per_gram + g));
+                }
             }
         }
     }

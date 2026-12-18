@@ -1215,6 +1215,10 @@ struct llama_model_base : public llama_model {
     void load_stats  (llama_model_loader & ml) override;
     void load_hparams(llama_model_loader & ml) override;
     void load_vocab  (llama_model_loader & ml) override;
+
+    // input-only merged tokens the vocabulary should apply (merged id -> pieces), null for none
+    virtual const std::unordered_map<llama_token, std::vector<llama_token>> * input_merges() const { return nullptr; }
+    virtual void load_input_merges(llama_model_loader & /*ml*/) {}
     bool load_tensors(llama_model_loader & ml) override;
     void load_prec_policy(llama_model_loader & ml);
 
