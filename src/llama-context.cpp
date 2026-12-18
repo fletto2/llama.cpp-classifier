@@ -413,7 +413,8 @@ llama_context::llama_context(
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+            cparams.auto_fkvr = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
+                                (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -801,6 +802,17 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fkvr) {
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+        if (cparams.fused_kv_rows && cparams.kv_unified) {
+            for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+                if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
+                    kv_rows_active = false;
+                    break;
+                }
+                if (node.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) {
+                    kv_rows_active = true;
+                }
+            }
+        }
         cparams.auto_fkvr = false;
     }
 
@@ -1880,7 +1892,7 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max); // fork: MTP state width
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
@@ -3144,7 +3156,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_batch    = cparams.n_batch;
     const auto n_vocab    = vocab.n_tokens();
     const auto n_embd     = hparams.n_embd;
-    const auto n_embd_out = hparams.n_embd_out();
+    const auto n_embd_out   = hparams.n_embd_out();
     const auto n_embd_nextn = hparams.n_embd_nextn();
 
     bool has_logits     = !cparams.embeddings || graph_has_logits;
@@ -3163,7 +3175,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
-    embd_nextn.size = has_embd_nextn ? n_embd_nextn*n_outputs_max  : 0;
+    embd_nextn.size = has_embd_nextn ? n_embd_nextn*n_outputs_max : 0;
 
     if (has_embd_nextn && !cparams.embeddings_nextn_masked) {
         // unmasked: nextn row exists for every token in the batch, not just
@@ -5294,6 +5306,10 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+bool llama_uses_kv_rows(const llama_context * ctx) {
+    return ctx->uses_kv_rows();
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {
