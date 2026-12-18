@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -147,6 +150,69 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
             }
             hparams.ple_head_offsets[h]     = (uint32_t) head_offsets[h];
             hparams.ple_head_vocab_sizes[h] = (uint32_t) head_vocab_sizes[h];
+        }
+
+        // merged input tokens (optional): ple.merge_tokens[i] stands for pieces [offsets[i], offsets[i+1]) of ple.merge_pieces;
+        // LLAMA_PLE_MERGE_MAP=<file> replaces them with a text map, one "merged piece piece ..." line per token
+        ple_merge.clear();
+        std::vector<uint32_t> m_tok, m_off, m_pcs;
+        if (const char * path = getenv("LLAMA_PLE_MERGE_MAP"); path && *path) {
+            std::ifstream f(path);
+            if (!f) {
+                throw std::runtime_error(format("LLAMA_PLE_MERGE_MAP: cannot open %s", path));
+            }
+            m_off.push_back(0);
+            for (std::string line; std::getline(f, line); ) {
+                std::istringstream ls(line);
+                std::vector<long long> v;
+                for (long long x; ls >> x; ) {
+                    v.push_back(x);
+                }
+                if (v.empty()) {
+                    continue;
+                }
+                for (long long x : v) {
+                    if (x < 0 || x > INT32_MAX) {
+                        throw std::runtime_error(format("LLAMA_PLE_MERGE_MAP: token id %lld out of range", x));
+                    }
+                }
+                m_tok.push_back((uint32_t) v[0]);
+                for (size_t k = 1; k < v.size(); ++k) {
+                    m_pcs.push_back((uint32_t) v[k]);
+                }
+                m_off.push_back((uint32_t) m_pcs.size());
+            }
+            LLAMA_LOG_INFO("%s: PLE merge map from %s\n", __func__, path);
+        } else if (ml.get_arr(LLM_KV_PLE_MERGE_TOKENS, m_tok, false)) {
+            ml.get_arr(LLM_KV_PLE_MERGE_OFFSETS, m_off);
+            ml.get_arr(LLM_KV_PLE_MERGE_PIECES,  m_pcs);
+        }
+        if (!m_tok.empty()) {
+            if (m_off.size() != m_tok.size() + 1 || m_off[0] != 0 || m_off.back() != m_pcs.size()) {
+                throw std::runtime_error("PLE merge map: offsets do not match the tokens and pieces");
+            }
+            for (size_t i = 0; i < m_tok.size(); ++i) {
+                if (m_off[i + 1] < m_off[i] + 2) {
+                    throw std::runtime_error(format("PLE merge map: token %u needs at least 2 pieces", m_tok[i]));
+                }
+                std::vector<llama_token> pcs(m_pcs.begin() + m_off[i], m_pcs.begin() + m_off[i + 1]);
+                for (llama_token t : pcs) {
+                    if (t == (llama_token) hparams.ple_eos_token_id) {
+                        throw std::runtime_error(format("PLE merge map: token %u contains the EOS token", m_tok[i]));
+                    }
+                }
+                if (!ple_merge.emplace((llama_token) m_tok[i], std::move(pcs)).second) {
+                    throw std::runtime_error(format("PLE merge map: token %u listed twice", m_tok[i]));
+                }
+            }
+            for (const auto & [tok, pcs] : ple_merge) {
+                for (llama_token t : pcs) {
+                    if (ple_merge.count(t)) {
+                        throw std::runtime_error(format("PLE merge map: token %d has merged piece %d", tok, t));
+                    }
+                }
+            }
+            LLAMA_LOG_INFO("%s: PLE merge map: %zu merged tokens, %zu pieces\n", __func__, ple_merge.size(), m_pcs.size());
         }
 
         // optional domain cut: a sorted list of the kept original rows plus a per-(head, last token) fallback block
@@ -466,6 +532,35 @@ static int32_t ple_table_row(const llama_model & model, const llama_hparams & hp
 // prompt's page faults overlap instead of waiting ubatch by ubatch. Predecessors come from the batch itself: the first
 // n-1 tokens of a sequence that continues a cached one get EOS-padded contexts here, so a few hints may miss (a hint,
 // never a lookup: set_input still computes every row exactly).
+int64_t llama_model_qwen4exp::ple_conv_cols(const llama_ubatch & ubatch, const llama_cparams & cparams) const {
+    const int64_t n_tokens = ubatch.n_tokens;
+    if (ple_merge.empty() || !ubatch.token) {
+        return n_tokens;
+    }
+    int64_t n_cols = 0;
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        int64_t n = 1;
+        if (!(ubatch.is_mixed() && ubatch.type[i])) {
+            ple_pieces(ubatch.token[i], n);
+        }
+        n_cols += n;
+    }
+    if (n_cols == n_tokens || ubatch.n_seqs != 1) {
+        return n_tokens;
+    }
+    // rollback snapshots and replay-pending columns are kept per token
+    if (cparams.n_rs_seq > 0) {
+        if (!cparams.rs_replay) {
+            return n_tokens;
+        }
+        const int64_t nst = ubatch.n_seq_tokens;
+        if (nst >= 2 && nst <= (int64_t) cparams.n_rs_seq + 1) {
+            return n_tokens;
+        }
+    }
+    return n_cols;
+}
+
 void llama_model_qwen4exp::prefetch_batch(const llama_batch & batch) const {
     ggml_tensor * ple = per_layer_tok_embd;
     if (!ple || !can_prefetch.count(ple) || !batch.token || batch.n_tokens <= 0) {
@@ -1814,10 +1909,16 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        const int64_t n_tok  = params.ubatch.n_tokens;
+        const int64_t n_cols = static_cast<const llama_model_qwen4exp &>(model).ple_conv_cols(params.ubatch, params.cparams);
+        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * n_cols &&
+               (piece_tok != nullptr) == (n_cols != n_tok) &&
+               (tok_last == nullptr || tok_last->ne[0] == n_tok);
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * rows      = nullptr;   // I32 [ple_n_heads * n_cols]
+    ggml_tensor * piece_tok = nullptr;   // I32 [n_cols], only when the conv runs on the piece stream
+    ggml_tensor * tok_last  = nullptr;   // I32 [n_tokens], same
 
     const llama_model & model;
 
@@ -1826,6 +1927,8 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<int64_t>     pl;
+    std::vector<int32_t>     ptok, tlast;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1849,7 +1952,12 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    const auto & qm = static_cast<const llama_model_qwen4exp &>(model);
+    // one row set per piece when the conv runs on the piece stream, else per token (its last piece)
+    const bool    per_piece = piece_tok != nullptr;
+    const int64_t n_cols    = rows->ne[0] / n_heads;
+
+    std::vector<int32_t> idx(n_heads * n_cols);
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         // the preceding tokens would be ambiguous, see get_prev_tokens()
@@ -1873,26 +1981,70 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    // the n-gram context runs over the piece stream: a merged token reads as its pieces
+    // (without a merge map every token is its own single piece, which is the reference hashing)
+    ptok.assign(per_piece ? n_cols : 0, 0);
+    tlast.assign(per_piece ? n_tokens : 0, 0);
+    std::vector<int64_t> ctx(n_gram);
+    int64_t col = 0;
     for (int64_t i = 0; i < n_tokens; ++i) {
-        // an EOS in the window resets everything at or before it
-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
-        // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
-        ctx[0] = tok_of(i);
-        bool cut = false;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
-        }
-
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                idx[i * n_heads + base + g] = ple_table_row(model, hparams, ctx.data(), n, base + g);
+        // pl = the last n_prev predecessor pieces (oldest first), then this token's own pieces;
+        // missing predecessors stay LLAMA_TOKEN_NULL
+        pl.clear();
+        for (int64_t j = 0; j < n_prev; ++j) {
+            const llama_token t = prev[i*n_prev + j];
+            int64_t np = 1;
+            const llama_token * pp = t < 0 || t == eos ? nullptr : qm.ple_pieces(t, np);
+            if (pp) {
+                pl.insert(pl.end(), pp, pp + np);
+            } else {
+                pl.push_back(t);
             }
         }
+        pl.erase(pl.begin(), pl.end() - n_prev);
+
+        const llama_token tok = tok_of(i);
+        int64_t np = 1;
+        const llama_token * pp = qm.ple_pieces(tok, np);
+        if (pp && !(ubatch->is_mixed() && ubatch->type[i])) {
+            pl.insert(pl.end(), pp, pp + np);
+        } else {
+            np = 1;
+            pl.push_back(tok);
+        }
+
+        for (int64_t q = (int64_t) pl.size() - (per_piece ? np : 1); q < (int64_t) pl.size(); ++q) {
+            // an EOS in the window resets everything at or before it
+            // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
+            // the EOS of the piece itself does not cut its own context, as in the reference
+            ctx[0] = pl[q];
+            bool cut = false;
+            for (int64_t s = 1; s < n_gram; ++s) {
+                const int64_t t = cut ? LLAMA_TOKEN_NULL : pl[q - s];
+                cut = cut || t < 0 || t == eos;
+                ctx[s] = cut ? eos : t;
+            }
+
+            for (int64_t n = 2; n <= n_gram; ++n) {
+                const int64_t base = (n - 2) * per_gram;
+                for (int64_t g = 0; g < per_gram; ++g) {
+                    idx[col * n_heads + base + g] = ple_table_row(model, hparams, ctx.data(), n, base + g);
+                }
+            }
+            if (per_piece) {
+                ptok[col] = (int32_t) i;
+            }
+            ++col;
+        }
+        if (per_piece) {
+            tlast[i] = (int32_t) (col - 1);
+        }
+    }
+    GGML_ASSERT(col == n_cols);
+
+    if (per_piece) {
+        ggml_backend_tensor_set(piece_tok, ptok.data(),  0, ptok.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(tok_last,  tlast.data(), 0, tlast.size()*sizeof(int32_t));
     }
 
     {
@@ -1915,7 +2067,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         ggml_tensor *        x,
         int64_t              state_cols,
         int64_t              channels,
-        int                  il) {
+        int                  il,
+        int64_t              n_new) {
     // without memory, the history is zero
     if (inp == nullptr) {
         ggml_tensor * state = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, state_cols, channels, x->ne[2]), 0.0f);
@@ -1923,7 +2076,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     }
 
     if (cparams.rs_replay) {
-        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
+        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il, nullptr, 0, n_new);
     }
 
     const int64_t n_seqs    = ubatch.n_seqs;
@@ -1955,9 +2108,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+    // with merged tokens in the ubatch the module may run on the piece stream: one column per piece
+    const int64_t n_cols = static_cast<const llama_model_qwen4exp &>(model).ple_conv_cols(ubatch, cparams);
+    ple_n_cols = n_cols;
+
+    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_cols);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+    if (n_cols != n_tokens) {
+        ple_inp->piece_tok = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_cols);
+        ple_inp->tok_last  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(ple_inp->piece_tok);
+        ggml_set_input(ple_inp->tok_last);
+        ple_piece_tok = ple_inp->piece_tok;
+        ple_tok_last  = ple_inp->tok_last;
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
@@ -1965,7 +2130,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }
-    emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
+    emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_cols);
     cb(emb, "ple_embd", -1);
 
     return emb;
@@ -1979,17 +2144,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
 
+    // on the piece stream: T = pieces; the query of a piece is its token's hidden state, and each token
+    // takes the gated value and the conv output of its last piece
+    const bool    pieces = ple_piece_tok != nullptr;
+    const int64_t T      = pieces ? ple_n_cols : n_tokens;
+
     ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
     ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
 
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
-        ggml_tensor * t = ggml_reshape_3d(ctx0, x, n_embd, hc, n_tokens);
+        ggml_tensor * t = ggml_reshape_3d(ctx0, x, n_embd, hc, ggml_nelements(x) / (n_embd * hc));
         return ggml_mul(ctx0, ggml_rms_norm(ctx0, t, hparams.f_norm_rms_eps), w);
     };
 
     key = grouped_norm(key, model.layers[il].ple_norm_key);
     ggml_tensor * query = grouped_norm(hidden, model.layers[il].ple_norm_query);
+    if (pieces) {
+        query = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, query, hc_dim, n_tokens), ple_piece_tok);
+        query = ggml_reshape_3d(ctx0, query, n_embd, hc, T);
+    }
 
     // per-stream dot product, then a signed square root before the sigmoid
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, key, query));
@@ -2000,16 +2174,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     cb(gate, "ple_gate", il);
 
     // [n_embd, 1, T] value broadcast across the hc streams, scaled by the gate
-    ggml_tensor * v3 = ggml_reshape_3d(ctx0, value, n_embd, 1, n_tokens);
-    v3 = ggml_repeat_4d(ctx0, v3, n_embd, hc, n_tokens, 1);
+    ggml_tensor * v3 = ggml_reshape_3d(ctx0, value, n_embd, 1, T);
+    v3 = ggml_repeat_4d(ctx0, v3, n_embd, hc, T, 1);
 
     ggml_tensor * gated = ggml_mul(ctx0, v3, gate);
     cb(gated, "ple_gated_value", il);
 
     ggml_tensor * normalized = grouped_norm(
-            ggml_reshape_2d(ctx0, gated, hc_dim, n_tokens),
+            ggml_reshape_2d(ctx0, gated, hc_dim, T),
             model.layers[il].ple_norm_conv);
-    normalized = ggml_reshape_2d(ctx0, normalized, hc_dim, n_tokens);
+    normalized = ggml_reshape_2d(ctx0, normalized, hc_dim, T);
 
     // depthwise causal conv, dilated by the n-gram size:
     //   out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k)*dilation]
@@ -2020,13 +2194,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     // the conv history is per sequence, so the input carries the sequence axis too
     // without memory, the ubatch is one sequence
+    // the piece stream is only used for single-sequence ubatches (ple_conv_cols)
     const int64_t n_seqs       = inp ? ubatch.n_seqs : 1;
-    const int64_t n_seq_tokens = inp ? ubatch.n_seq_tokens : ubatch.n_tokens;
+    const int64_t n_seq_tokens = pieces ? T : inp ? ubatch.n_seq_tokens : ubatch.n_tokens;
 
     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
     ggml_tensor * padded = build_conv_state_at(inp, inp ? inp->mctx->get_p_l(il) : nullptr,
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
-            hist, hc_dim, il);
+            hist, hc_dim, il, pieces ? T : -1);
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
@@ -2052,6 +2227,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     }
 
     conv_out = ggml_silu(ctx0, conv_out);
+    if (pieces) {
+        conv_out = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, conv_out, hc_dim, T), ple_tok_last);
+        gated    = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, gated,    hc_dim, T), ple_tok_last);
+        gated    = ggml_reshape_3d(ctx0, gated, n_embd, hc, n_tokens);
+    }
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 

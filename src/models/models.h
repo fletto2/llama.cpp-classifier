@@ -94,7 +94,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int64_t              channels,
             int                  il,
             ggml_tensor *        hist_rows = nullptr,
-            int64_t              blk       = 0);
+            int64_t              blk       = 0,
+            int64_t              n_new     = -1);   // columns of x when they are not the ubatch tokens (committing ubatch only)
 
     ggml_tensor * build_recurrent_attn_replay(
             llm_graph_input_rs * inp,
@@ -3179,6 +3180,27 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     void prefetch_batch(const llama_batch & batch) const override;
 
+    // merged input tokens: merged id -> its pieces (the token ids the stock tokenizer would emit), from the
+    // ple.merge_* keys or the file named by LLAMA_PLE_MERGE_MAP. The PLE n-gram rows and the PLE conv history are
+    // fed the piece stream, so the table and the conv see what they were trained on.
+    std::unordered_map<llama_token, std::vector<llama_token>> ple_merge;
+
+    // pieces of a token: the map entry, or the token itself
+    const llama_token * ple_pieces(llama_token t, int64_t & n) const {
+        const auto it = t >= 0 && !ple_merge.empty() ? ple_merge.find(t) : ple_merge.end();
+        if (it == ple_merge.end()) {
+            n = 1;
+            return nullptr;
+        }
+        n = (int64_t) it->second.size();
+        return it->second.data();
+    }
+
+    // columns of the PLE conv for this ubatch: the piece count when the conv can run on the piece stream
+    // (one sequence, no pending replay tokens kept), else the token count (the merged token then stands for its
+    // last piece)
+    int64_t ple_conv_cols(const llama_ubatch & ubatch, const llama_cparams & cparams) const;
+
     class llm_graph_input_kpool;
 
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -3300,10 +3322,16 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * x,
                         int64_t   state_cols,
                         int64_t   channels,
-                            int   il);
+                            int   il,
+                        int64_t   n_new = -1);
 
         ggml_tensor * build_inp_ple(
   const llama_memory_hybrid_idx_context * mctx_hyb);
+
+        // piece layout of the PLE module when the conv runs on the piece stream, else null
+        ggml_tensor * ple_piece_tok = nullptr;   // I32 [n_cols]: token index of each piece
+        ggml_tensor * ple_tok_last  = nullptr;   // I32 [n_tokens]: piece index of each token's last piece
+        int64_t       ple_n_cols    = 0;
 
         ggml_tensor * build_ple(
              llm_graph_input_rs * inp,

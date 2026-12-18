@@ -142,14 +142,17 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
         int64_t              channels,
         int                  il,
         ggml_tensor *        hist_rows,
-        int64_t              blk) {
+        int64_t              blk,
+        int64_t              n_new) {
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head = mctx_cur->get_head();
 
     const int64_t n_hist       = n_conv + cparams.n_rs_seq + 1;
     const int64_t n_seqs       = ubatch.n_seqs;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    // the pending columns are kept per token, so other column counts are only allowed when nothing stays pending
+    GGML_ASSERT(n_new < 0 || n_new == (int64_t) ubatch.n_seq_tokens || !rs_replay_keep(cparams, ubatch.n_seq_tokens));
+    const int64_t n_seq_tokens = n_new >= 0 ? n_new : (int64_t) ubatch.n_seq_tokens;
 
     GGML_ASSERT(conv_states_all->ne[0] % (channels*n_hist) == 0);
     const int64_t n_blk = conv_states_all->ne[0] / (channels*n_hist);
@@ -184,7 +187,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     cb(conv_input, "conv_input", il);
 
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
-    const int64_t n_dst = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
+    const int64_t n_dst = rs_replay_keep(cparams, ubatch.n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
 
     ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
             (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
