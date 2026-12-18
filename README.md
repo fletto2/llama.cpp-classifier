@@ -16,7 +16,14 @@ This is [llama.cpp](https://github.com/ggml-org/llama.cpp), kept in sync with up
 - **CPU + integrated GPU co-processing** of Q4_0 matrix products for prompt processing on boards whose GPU shares memory with the CPU (`GGML_CPU_COPROC_VULKAN`).
 - **Bolmo / Bwen byte-level models** (arch `bolmo`): conversion, quantization and `llama-bolmo` for generation and per-byte scoring.
 - **KV-cache fold** (`llama-kv-fold`): per-channel key scales and a key offset written into the model, exact for attention, so a 4.5-bit K cache loses about 7–12× less.
-- **Smaller changes:** fixes to the server's `ngram-cache` drafter, Q8_1 input reuse and a per-fusion switch in CUDA, per-layer FFN widths for `qwen3`, embeddings output on models with an MTP block (`qwen4exp`, `deepseek4`), and a Vulkan `mul_mmq` fix. See [Other changes](#other-changes).
+- **Row-subset output head:** a file may store only some rows of `output.weight` plus their token ids (`output_rows`); the dropped tokens get -inf logits, so samplers work unchanged. See [Row-subset output head](#row-subset-output-head).
+- **qwen4exp n-gram (PLE) table work:** a domain-cut table (kept rows plus a per-head fallback block), a hot-row layout with load warm-up and batch look-ahead (`llama-ple-hotpack`), and merged input tokens that the table reads as their pieces. See [qwen4exp PLE table](#qwen4exp-ple-table).
+- **NVFP4 K/V cache and a tiered KV cache** (`-ctk nvfp4 -ctv nvfp4`; `--kv-tier-window N --kv-host-type`): recent tokens in a full-precision device tier, older ones in a low-bit host tier. See [KV cache: NVFP4 and tiers](#kv-cache-nvfp4-and-tiers).
+- **GAUSS8D** (ggml type 152): a 2.5-bit vector-quantized type with its own encoder (`llama-quantize GAUSS8D`), CPU and CUDA paths; and a converter for `.basalt` packs. See [GAUSS8D and Basalt packs](#gauss8d-and-basalt-packs).
+- **Per-token sparse FFN on the CPU** (`--ffn-sparse`): per-layer predictors choose the FFN units to compute for each decoded token. See [Sparse FFN](#sparse-ffn-ffn-sparse).
+- **Training checkpoints:** optimizer state saved and resumed bit-identically (`llama-finetune --save-every/--opt-state/--resume`; `save_every` and `resume` in `POST /lora/train`).
+- **Old NVIDIA cards:** fp32 matrix-vector kernels and a faster dp4a emulation for GPUs without dp4a (Kepler, Maxwell, GP100).
+- **Smaller changes:** fixes to the server's `ngram-cache` drafter, Q8_1 input reuse and a per-fusion switch in CUDA, per-layer FFN widths for `qwen3`, BitNet input norms for `gemma3`, `llama-probe`, and a Vulkan `mul_mmq` fix. See [Other changes](#other-changes).
 
 Everything else is unchanged upstream code. For building, models, tools and the full documentation, see the [official llama.cpp README](https://github.com/ggml-org/llama.cpp/blob/master/README.md).
 
@@ -397,6 +404,60 @@ temperature 0) the output matched the run without a draft exactly. A code prompt
 (10.9 tokens per verify, 3.2x; the Q4_K_M drafter 53%, 2.6x). Prose accepted 13% and ran slightly slower on the CPU,
 where checking 16 tokens costs real compute. GPU speed is not measured here.
 
+## Row-subset output head
+
+A GGUF may hold only K rows of `output.weight` together with an `output_rows` tensor (I64) listing their token ids. The
+loader builds a K-row head, and the logits of those K rows are scattered into the full vocabulary with -inf everywhere
+else, so samplers, the logits buffer and backend sampling see the usual vocabulary size. The input token table stays
+whole. It works for any architecture whose head is `output.weight`. Use it to drop output rows a model never needs to
+produce (e.g. scripts outside the target languages) and save their memory and compute.
+
+## qwen4exp PLE table
+
+The `qwen4exp` n-gram embedding table (PLE) is the largest tensor of those models and is read a few rows per token.
+The fork adds three things to it:
+
+- **Domain cut:** optional keys `qwen4exp.ple.cut_rows` (sorted kept row ids) and `qwen4exp.ple.cut_fallback_vocab` (V).
+  The table then holds the kept rows followed by one block of V rows per head; a lookup whose row was dropped reads
+  its head's row for the last token. Lookups use a bucket index built at load.
+- **Hot-row layout:** `llama-ple-hotpack IN.gguf COUNTS.npy OUT.gguf` stores the kept rows most-used first and writes
+  `qwen4exp.ple.cut_pos`. With that key the loader reads the first 600 MiB of the table ahead
+  (`LLAMA_ARG_PLE_WARM`, in MiB), and a batch of several ubatches has all its table rows hinted to the OS before the
+  first one runs. On a cold start this took first-request decode from 26-29 to 68-76 tok/s on our 35B cut.
+- **Merged input tokens:** a map from a token id to the run of ordinary tokens (pieces) it stands for, given as keys
+  `<arch>.ple.merge_tokens` / `merge_offsets` / `merge_pieces` or as a text file in `LLAMA_PLE_MERGE_MAP` (one
+  `merged piece piece ...` line per token). The tokenizer replaces piece runs with merged ids (longest first), the
+  table is hashed and its convolution fed on the piece stream so it sees the same n-grams as the unmerged text, and
+  merged ids get -inf logits (input only). Without a map nothing changes. This shortens agent contexts (about 8% on
+  our logs), but the model still loses some accuracy on the merged text unless its embedding rows are trained.
+
+## KV cache: NVFP4 and tiers
+
+- `-ctk nvfp4 -ctv nvfp4`: K/V cache in NVFP4 (CPU and CUDA), with no attention Hadamard rotation for this type (the
+  rotation spread Qwen's outlier channels into every 16-value block). Qwen3-1.7B at context 2048, KL divergence against
+  an f16 cache: nvfp4 0.158, q4_0 0.270.
+- Tiered KV cache (`--kv-tier-window N --kv-host-type[-k|-v] TYPE`): the last N tokens stay in a device tier, older
+  ones move to a host tier of another type, and attention combines the two with `ggml_flash_attn_ext_lse`. Qwen3-1.7B
+  at context 8192, window 1024, 4-bit host tier: KL 0.033 against 0.252 for a full q4_0 cache. There is no CUDA LSE
+  kernel yet, so on GPU builds the tier's attention runs on the CPU. Design: `docs/kv-tier.md`.
+
+## GAUSS8D and Basalt packs
+
+- `GGML_TYPE_GAUSS8D` (152): vector quantization in groups of 64 at 2.5 bits per weight with a codebook bank
+  (`gauss8d.codebook_bank`). CPU dequantization and AVX2 dot product, CUDA dequantization (matrix products through
+  cuBLAS), an imatrix-weighted encoder (`llama-quantize GAUSS8D`) and `convert_g8d_to_gguf.py` for published `.g8d`
+  v1.1 files. Bit-exact against the format's reference implementation.
+- `.basalt` packs (v2 / v3) convert to GGUF: NVFP4 experts map one to one onto `block_nvfp4`, int8 to Q8_0 plus a
+  per-row scale, F8_E4M3 and IQ4_NL as is, and the int4 engram table is imported as the model's PLE table.
+
+## Sparse FFN (`--ffn-sparse`)
+
+`--ffn-sparse FILE` loads small per-layer predictors (`fsp.w1/b1/w2/b2.<il>`) and transposed down projections. For
+decode batches (up to `--ffn-sparse-max-tokens`) two CPU ops compute only the FFN units the predictor ranks highest
+(`--ffn-sparse-keep` fraction, from layer `--ffn-sparse-from`). With keep 1.0 the output equals the dense graph.
+Qwen3-1.7B-Base F16, keep 0.5 from layer 20: perplexity x1.011. Needs gate / up weights in CPU memory
+(`--no-repack`) and no weight scales or down bias. Also supports gated-ReLU Qwen3 files.
+
 ## Other changes
 
 - **`ngram-cache` speculative drafter in llama-server:** the context cache is reset per request (a slot used to keep
@@ -409,12 +470,20 @@ where checking 16 tokens costs real compute. GPU speed is not measured here.
   `unary`, `dsv4hc`).
 - **`qwen3` per-layer FFN width:** `qwen3.feed_forward_length` may be an array, so a file whose FFN layers have
   different widths (after width pruning) loads.
-- **Embeddings on `qwen4exp` and `deepseek4`:** the MTP hidden-state width (`llama_model_n_embd_nextn`) is separate from
-  the embeddings output width, so embeddings readouts (`--embeddings`, `llama-embedding`) no longer read past the end of
-  the output and abort.
 - **FFN down-projection bias:** the generic tensor pass loads `blk.N.ffn_down.bias` (`[n_embd]`, F32) for any
   architecture that has no down bias of its own, and the `qwen3` graph adds it. A model narrowed by removing FFN units
   stores their mean output there (mean replacement folded into a bias); other graphs ignore it for now.
+- **Training checkpoints:** `ggml_opt_state_save` / `llama_opt_state_load` write and read the AdamW moments, the step
+  counter, the trainable tensors and the data position. `llama-finetune --save-every N --opt-state FILE --resume` and
+  `POST /lora/train` (`save_every`, `resume`) use them; a resumed run gives bit-identical adapters to a straight run.
+  The server rejects a state from a job with other settings.
+- **Old NVIDIA GPUs:** fp32 matrix-vector kernels for Q8_0, Q4_0 and K-quants on Kepler / Maxwell / GP100 (no dp4a),
+  a dp4a emulation built on `vmad` that is 10-15% faster there, and classic batched SGEMM below compute 5.0. On sm_60+,
+  Q3_K uses MMVQ (`GGML_CUDA_KEPLER_Q3K` restores the fp32 kernel).
+- **`gemma3` BitNet input norms:** optional RMSNorms in front of every projection (`*_norm_in`), as in
+  microsoft/bitnet-embedding-270m; its embeddings match Microsoft's runtime at cosine 0.999.
+- **`llama-probe`** (`tools/probe`): the pooled late-layer direction of a phrase, read out by cosine against the output
+  rows, with signals of how well the model knows it (NLL, sharpness, agreement across layers).
 - **`llama-classifier train`:** a training line without a `"term"` field is accepted again (it had been rejected as
   missing its label since span pooling was added).
 - **Vulkan `mul_mmq`:** the compute loop no longer runs k steps past the end of the matrix, which multiplied stale shared
