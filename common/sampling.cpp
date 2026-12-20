@@ -676,6 +676,47 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
     }
 
+    // wllm fork: greedy resampling on the top candidates first. Applying the grammar to the whole vocabulary costs ~15 ms
+    // per rejected token on a 262k vocabulary (Gemma) on a slow CPU. With greedy sampling and no logit bias, the samplers
+    // in the chain only lower logits (penalties) or truncate, so if the best valid token among the M highest raw logits
+    // still beats the (M+1)-th raw logit, it is the token the full pass would pick. Otherwise fall through to the full pass.
+    // WLLM_GRAMMAR_TOPK=0 turns it off; WLLM_GRAMMAR_TOPK=N sets M (default 256).
+    {
+        static const int topk_m = []() {
+            const char * env = getenv("WLLM_GRAMMAR_TOPK");
+            return env ? std::atoi(env) : 256;
+        }();
+        if (topk_m > 0 && gsmpl->params.temp <= 0.0f && gsmpl->params.logit_bias.empty()) {
+            gsmpl->set_logits(ctx, idx);
+            llama_sampler_apply(rbudget, &cur_p);
+
+            const size_t m = std::min<size_t>((size_t) topk_m, cur_p.size);
+            const auto desc = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
+            float outside_max = -INFINITY;
+            if (m < cur_p.size) {
+                std::nth_element(cur_p.data, cur_p.data + m, cur_p.data + cur_p.size, desc);
+                outside_max = cur_p.data[m].logit;
+            }
+            std::sort(cur_p.data, cur_p.data + m, desc);
+
+            llama_token_data_array sub = { cur_p.data, m, -1, true };
+            if (grammar_should_apply(gsmpl)) {
+                llama_sampler_apply(grmr, &sub);
+            }
+            bool any_valid = false;
+            for (size_t i = 0; i < sub.size; ++i) {
+                if (sub.data[i].logit != -INFINITY) { any_valid = true; break; }
+            }
+            if (any_valid) {
+                llama_sampler_apply(chain, &sub);
+                if (sub.selected >= 0 && sub.data[sub.selected].logit != -INFINITY && sub.data[sub.selected].logit >= outside_max) {
+                    cur_p = sub;
+                    return sub.data[sub.selected].id;
+                }
+            }
+        }
+    }
+
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
     gsmpl->set_logits(ctx, idx);
