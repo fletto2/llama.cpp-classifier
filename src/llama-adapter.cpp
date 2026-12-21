@@ -600,7 +600,150 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         }
     }
 
+    // Some converters fuse two weights that read the same input into one (Qwen3.5/3.6 family: attn_qkv + attn_gate
+    // -> attn_qkv_gate, ssm_beta + ssm_alpha -> ssm_beta_alpha, rows [first | second]), but adapters keep the parts.
+    // When the base has only the fused weight, build one exact LoRA pair for it on the host:
+    //   A = [A1; A2] (rank r1 + r2), B = diag(B1 * R/r1, B2 * R/r2), R = r1 + r2,
+    // the B blocks scaled so that get_scale()'s alpha / R gives each part its own alpha / r_i.
+    // A part missing from the adapter gets zero rows in B and no rank.
+    struct fused_lora_data {
+        int64_t n_in = 0, rank = 0, n_out = 0;
+        std::vector<float> a; // [rank][n_in]
+        std::vector<float> b; // [n_out][rank]
+    };
+    std::map<std::string, fused_lora_data> fused_data;
+    {
+        static const std::pair<const char *, std::pair<const char *, const char *>> shared_input_merges[] = {
+            { "attn_qkv_gate.weight",  { "attn_qkv.weight", "attn_gate.weight"  } },
+            { "ssm_beta_alpha.weight", { "ssm_beta.weight", "ssm_alpha.weight"  } },
+        };
+        auto read_f32 = [&](const ggml_tensor * t) {
+            const size_t offs = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), gguf_find_tensor(ctx_gguf.get(), t->name));
+            const size_t size = ggml_nbytes(t);
+            if (offs + size < offs || offs + size > gguf_file.size()) {
+                throw std::runtime_error(format("LoRA tensor '%s' data is not within the file bounds, file is corrupted or incomplete", t->name));
+            }
+            const auto * traits = ggml_get_type_traits(t->type);
+            if (t->type != GGML_TYPE_F32 && !traits->to_float) {
+                throw std::runtime_error(format("LoRA tensor '%s' has type %s, which cannot be fused", t->name, ggml_type_name(t->type)));
+            }
+            std::vector<uint8_t> raw(size);
+            gguf_file.seek(offs, SEEK_SET);
+            gguf_file.read_raw(raw.data(), size);
+            std::vector<float> out(ggml_nelements(t));
+            if (t->type == GGML_TYPE_F32) {
+                memcpy(out.data(), raw.data(), size);
+            } else {
+                traits->to_float(raw.data(), out.data(), ggml_nelements(t));
+            }
+            return out;
+        };
+        std::vector<std::string> unmatched;
+        for (const auto & it : ab_map) {
+            if (!model.get_tensor(it.first.c_str())) {
+                unmatched.push_back(it.first);
+            }
+        }
+        for (const std::string & name : unmatched) {
+            if (ab_map.find(name) == ab_map.end()) {
+                continue; // consumed as the other half of an earlier merge
+            }
+            for (const auto & m : shared_input_merges) {
+                const char * parts[2] = { m.second.first, m.second.second };
+                int idx = str_endswith(name, std::string(".") + parts[0]) ? 0 : str_endswith(name, std::string(".") + parts[1]) ? 1 : -1;
+                if (idx < 0) {
+                    continue;
+                }
+                const std::string prefix = name.substr(0, name.size() - strlen(parts[idx]));
+                const std::string merged = prefix + m.first;
+                const ggml_tensor * mt = model.get_tensor(merged.c_str());
+                if (!mt) {
+                    break; // the base has neither layout: the usual error below
+                }
+                const std::string part_names[2] = { prefix + parts[0], prefix + parts[1] };
+                const llama_adapter_lora_weight * pw[2] = { nullptr, nullptr };
+                for (int i = 0; i < 2; ++i) {
+                    auto pit = ab_map.find(part_names[i]);
+                    if (pit != ab_map.end()) {
+                        if (!pit->second.a || !pit->second.b) {
+                            throw std::runtime_error("LoRA tensor pair for '" + part_names[i] + "' is missing one component");
+                        }
+                        if (model.get_tensor(part_names[i].c_str())) {
+                            throw std::runtime_error("base model has both '" + merged + "' and '" + part_names[i] + "'");
+                        }
+                        pw[i] = &pit->second;
+                    }
+                }
+                fused_lora_data fd;
+                fd.n_in  = mt->ne[0];
+                fd.n_out = mt->ne[1];
+                if (mt->ne[2] != 1) {
+                    throw std::runtime_error("cannot fuse LoRA parts into expert tensor '" + merged + "'");
+                }
+                int64_t out_i[2] = { 0, 0 };
+                for (int i = 0; i < 2; ++i) {
+                    if (pw[i]) {
+                        const ggml_tensor * a = pw[i]->a;
+                        const ggml_tensor * b = pw[i]->b;
+                        if (a->ne[0] != fd.n_in || a->ne[1] != b->ne[0] || a->ne[2] != 1 || b->ne[2] != 1) {
+                            throw std::runtime_error("tensor '" + part_names[i] + "' has incorrect shape for fusing into '" + merged + "'");
+                        }
+                        out_i[i] = b->ne[1];
+                        fd.rank += a->ne[1];
+                    }
+                }
+                // a part the adapter lacks takes the rows the other one leaves
+                for (int i = 0; i < 2; ++i) {
+                    if (!pw[i]) {
+                        out_i[i] = fd.n_out - out_i[1 - i];
+                    }
+                }
+                if (out_i[0] + out_i[1] != fd.n_out || out_i[0] < 0 || out_i[1] < 0) {
+                    throw std::runtime_error("LoRA parts of '" + merged + "' do not add up to its rows (hint: maybe wrong base model?)");
+                }
+                fd.a.assign(fd.rank * fd.n_in, 0.0f);
+                fd.b.assign(fd.n_out * fd.rank, 0.0f);
+                int64_t r0 = 0, row0 = 0;
+                for (int i = 0; i < 2; ++i) {
+                    if (pw[i]) {
+                        const int64_t r = pw[i]->a->ne[1];
+                        const std::vector<float> a = read_f32(pw[i]->a);
+                        const std::vector<float> b = read_f32(pw[i]->b);
+                        memcpy(fd.a.data() + r0 * fd.n_in, a.data(), a.size() * sizeof(float));
+                        const float s = (float) fd.rank / (float) r;
+                        for (int64_t row = 0; row < out_i[i]; ++row) {
+                            for (int64_t k = 0; k < r; ++k) {
+                                fd.b[(row0 + row) * fd.rank + r0 + k] = b[row * r + k] * s;
+                            }
+                        }
+                        r0 += r;
+                        ab_map.erase(part_names[i]);
+                    }
+                    row0 += out_i[i];
+                }
+                LLAMA_LOG_INFO("%s: fused LoRA for '%s' and '%s' into '%s' (rank %lld)\n", __func__,
+                        part_names[0].c_str(), part_names[1].c_str(), merged.c_str(), (long long) fd.rank);
+                fused_data[merged] = std::move(fd);
+                break;
+            }
+        }
+    }
+
     // add tensors
+    for (auto & it : fused_data) {
+        const std::string & name = it.first;
+        const fused_lora_data & fd = it.second;
+        const auto * model_tensor = model.get_tensor(name.c_str());
+        if (model.hdmd.inverse_blocks.count(name)) {
+            throw std::runtime_error("LoRA tensor '" + name + "' targets a prism.hadamard latent lookup table, which is not supported");
+        }
+        ggml_context * dev_ctx = ctx_for_buft(llama_adapter_lora_buft(model_tensor));
+        ggml_tensor * tensor_a = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_F32, fd.n_in, fd.rank);
+        ggml_tensor * tensor_b = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_F32, fd.rank, fd.n_out);
+        ggml_format_name(tensor_a, "%s.lora_a", name.c_str());
+        ggml_format_name(tensor_b, "%s.lora_b", name.c_str());
+        adapter.ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b);
+    }
     for (auto & it : ab_map) {
         const std::string & name = it.first;
         llama_adapter_lora_weight & w = it.second;
@@ -684,8 +827,14 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             ggml_backend_tensor_set(dev, read_buf.data(), 0, size);
         };
         for (auto & it : adapter.ab_map) {
+            auto dev = it.second;
+            auto fit = fused_data.find(it.first);
+            if (fit != fused_data.end()) {
+                ggml_backend_tensor_set(dev.a, fit->second.a.data(), 0, ggml_nbytes(dev.a));
+                ggml_backend_tensor_set(dev.b, fit->second.b.data(), 0, ggml_nbytes(dev.b));
+                continue;
+            }
             auto orig = ab_map[it.first];
-            auto dev  = it.second;
             set_tensor(orig.a, dev.a);
             set_tensor(orig.b, dev.b);
         }
