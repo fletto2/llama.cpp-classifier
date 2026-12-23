@@ -1417,7 +1417,7 @@ static void mul_mat_vec_q_moe_launch(
 // The small_k and halve_iters flags of the ncols_dst == 1 kernel, halve_iters not yet masked by can_halve_iters.
 template <ggml_type type>
 static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_parameter_table_id table_id, const int warp_size, const int ncols_x,
-        const bool has_ids) {
+        const bool has_ids, const int nrows_x = 0) {
     // How the K loop divides up at the baseline block width, both decisions below use these.
     constexpr int qk                    = ggml_cuda_type_traits<type>::qk;
     constexpr int qi                    = ggml_cuda_type_traits<type>::qi;
@@ -1455,8 +1455,9 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
             // Trellis types: a 128-thread block per row leaves the codebook gathers latency bound (one or two
             // lanes per thread); computing nwarps rows per block gives each thread nwarps independent rows and
             // shares the block's shared-memory codebook load. Only when the rows divide evenly: the kernel does
-            // not guard its weight reads past the last row (expert matrices: 640 / 2560 rows).
-            if (ncols_dst == 1 && ggml_cuda_type_is_tq(type) && nwarps > 1 && nrows_x % nwarps == 0) {
+            // not guard its weight reads past the last row (expert matrices: 640 / 2560 rows). nrows_x == 0 (grouped
+            // launches, whose matrices differ in rows) keeps it off.
+            if (ggml_cuda_type_is_tq(type) && nwarps > 1 && nrows_x > 0 && nrows_x % nwarps == 0) {
                 static const bool tq_rows = [] { const char * e = getenv("GGML_CUDA_TQ_MMVQ_ROWS"); return !e || atoi(e) != 0; }();
                 use = use || tq_rows;
             }
@@ -1535,7 +1536,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     // Avoid compiling a second GB10 kernel for types whose block width does not change.
     static constexpr bool can_halve_iters =
         calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10);
-    const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, has_ids) : std::pair<bool, bool>{};
+    const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, has_ids, nrows_x) : std::pair<bool, bool>{};
     const bool small_k     = flags.first;
     const bool halve_iters = can_halve_iters && flags.second;
 
