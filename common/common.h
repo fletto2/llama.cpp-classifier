@@ -639,6 +639,7 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type act_type     = GGML_TYPE_F32; // activation data type (BF16 only where supported)
 
     // tiered KV cache: the most recent kv_tier_window positions stay in the main cache, all of them in host memory
     uint32_t  kv_tier_window   = 0;              // 0 = disabled
