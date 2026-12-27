@@ -716,7 +716,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             return env ? std::atoi(env) : 256;
         }();
         if (topk_m > 0 && gsmpl->params.temp <= 0.0f && gsmpl->params.logit_bias.empty()) {
-            gsmpl->set_logits(ctx, idx);
+            gsmpl->set_logits(ctx, idx, 0); // all logits: the top-M test compares against the (M+1)-th raw logit
             llama_sampler_apply(rbudget, &cur_p);
 
             const size_t m = std::min<size_t>((size_t) topk_m, cur_p.size);
