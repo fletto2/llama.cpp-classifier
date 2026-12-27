@@ -169,9 +169,17 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
 
-    // fusion is not universally faster on Pascal
+    // fusion is not universally faster on Pascal; on the Tesla P100 (cc 6.0) it is (+2.5% Q8_0, +4.9% Q4_K_M decode,
+    // 1.7B model, bit-exact), so cc 6.0 fuses. GGML_CUDA_FUSION_PASCAL=1 enables it below Volta, =0 disables it there
     if (cc < GGML_CUDA_CC_VOLTA) {
-        return false;
+        static const int pascal_env = [] {
+            const char * e = getenv("GGML_CUDA_FUSION_PASCAL");
+            return e ? atoi(e) : -1;
+        }();
+        const bool fuse = pascal_env >= 0 ? pascal_env > 0 : cc == GGML_CUDA_CC_PASCAL;
+        if (!fuse) {
+            return false;
+        }
     }
     //we only support fusion for ncols_dst = 1
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
