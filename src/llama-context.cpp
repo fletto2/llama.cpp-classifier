@@ -5258,6 +5258,12 @@ void llama_context::opt_epoch_iter(
             gf_res_prev_active = nullptr;
             res->reset();
 
+            static const int train_prof = []() {
+                const char * e = getenv("LLAMA_TRAIN_PROF");
+                return e ? atoi(e) : 0;
+            }();
+            const int64_t t_p0 = train_prof >= 1 ? ggml_time_us() : 0;
+
             auto * gf = model.build_graph(gparams);
 
             struct ggml_context * ctx_compute_opt;
@@ -5272,12 +5278,16 @@ void llama_context::opt_epoch_iter(
                 ctx_compute_opt = ggml_init(params);
             }
             ggml_opt_prepare_alloc(opt_ctx, ctx_compute_opt, gf, res->get_inp_tokens(), res->get_logits());
+            const int64_t t_p1 = train_prof >= 1 ? ggml_time_us() : 0;
             ggml_opt_alloc(opt_ctx, train);
+            const int64_t t_p2 = train_prof >= 1 ? ggml_time_us() : 0;
 
             res->set_inputs(&ubatch);
+            size_t prof_label_bytes = 0;
             {
                 struct ggml_tensor * labels = ggml_opt_labels(opt_ctx);
                 GGML_ASSERT(labels->ne[1] == n_ubatch);
+                prof_label_bytes = ggml_nbytes(labels);
                 ggml_set_zero(labels);
                 const float onef = 1.0f;
                 for (uint32_t pos_ubatch = 0; pos_ubatch < n_ubatch; ++pos_ubatch) {
@@ -5286,12 +5296,35 @@ void llama_context::opt_epoch_iter(
                     ggml_backend_tensor_set(labels, &onef, (pos_ubatch*labels->ne[0] + labels_sparse[ilabel])*sizeof(float), sizeof(float));
                 }
             }
+            const int64_t t_p3 = train_prof >= 1 ? ggml_time_us() : 0;
             copy_experts.reset();
             ggml_opt_eval(opt_ctx, result);
+            const int64_t t_p4 = train_prof >= 1 ? ggml_time_us() : 0;
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
             }
             ggml_free(ctx_compute_opt);
+            if (train_prof >= 1) {
+                const int64_t t_p5 = ggml_time_us();
+                const double tot_ms = std::max(1e-3, (t_p5 - t_p0) / 1000.0);
+                const double bld_ms = (t_p1 - t_p0) / 1000.0;
+                const double alc_ms = (t_p2 - t_p1) / 1000.0;
+                const double lbl_ms = (t_p3 - t_p2) / 1000.0;
+                const double evl_ms = (t_p4 - t_p3) / 1000.0;
+                const double fre_ms = (t_p5 - t_p4) / 1000.0;
+                static int64_t prof_step = 0;
+                prof_step++;
+                if (prof_step <= 5 || prof_step % 10 == 0) {
+                    fprintf(stderr, "[train_prof][step] step=%" PRId64 " train=%d n_tok=%u tok/s=%.1f total=%.2fms | build=%.2fms(%.1f%%) alloc=%.2fms(%.1f%%) labels=%.2fms(%.1f%%,%.1fMB) eval=%.2fms(%.1f%%) free=%.2fms(%.1f%%)\n",
+                            prof_step, (int) train, ubatch.n_tokens,
+                            (double) ubatch.n_tokens / (tot_ms / 1000.0), tot_ms,
+                            bld_ms, 100.0 * bld_ms / tot_ms,
+                            alc_ms, 100.0 * alc_ms / tot_ms,
+                            lbl_ms, 100.0 * lbl_ms / tot_ms, (double) prof_label_bytes / (1024.0 * 1024.0),
+                            evl_ms, 100.0 * evl_ms / tot_ms,
+                            fre_ms, 100.0 * fre_ms / tot_ms);
+                }
+            }
 
             pos_batch += ubatch.n_tokens;
         } while (mctx->next());

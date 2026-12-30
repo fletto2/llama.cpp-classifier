@@ -2717,6 +2717,64 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     sched->is_alloc = true;
 
+    // wllm Tier-2 training profiler: dump split table, fallback trigger ops, cross-backend copy bytes, and peak buffer sizes
+    {
+        static const int train_prof = []() {
+            const char * e = getenv("LLAMA_TRAIN_PROF");
+            return e ? atoi(e) : 0;
+        }();
+        if (train_prof >= 1) {
+            static int prev_n_nodes  = -1;
+            static int prev_n_splits = -1;
+            if (sched->graph.n_nodes != prev_n_nodes || sched->n_splits != prev_n_splits) {
+                prev_n_nodes  = sched->graph.n_nodes;
+                prev_n_splits = sched->n_splits;
+                fprintf(stderr, "[train_prof][sched] n_nodes=%d n_leafs=%d n_splits=%d n_backends=%d",
+                        sched->graph.n_nodes, sched->graph.n_leafs, sched->n_splits, sched->n_backends);
+                for (int b = 0; b < sched->n_backends; b++) {
+                    const size_t bsz = ggml_backend_sched_get_buffer_size(sched, sched->backends[b]);
+                    fprintf(stderr, " | %s=%.1fMB", ggml_backend_name(sched->backends[b]), (double) bsz / (1024.0 * 1024.0));
+                }
+                fprintf(stderr, "\n");
+                size_t total_copy_bytes = 0;
+                const int max_print = train_prof >= 2 ? sched->n_splits : (sched->n_splits < 32 ? sched->n_splits : 32);
+                for (int s = 0; s < sched->n_splits; s++) {
+                    const struct ggml_backend_sched_split * sp = &sched->splits[s];
+                    size_t sp_copy_bytes = 0;
+                    for (int k = 0; k < sp->n_inputs; k++) {
+                        if (sp->inputs[k].tensor) {
+                            sp_copy_bytes += ggml_nbytes(sp->inputs[k].tensor);
+                        }
+                    }
+                    total_copy_bytes += sp_copy_bytes;
+                    if (s < max_print) {
+                        const struct ggml_tensor * trig = nullptr;
+                        for (int ni = sp->i_start; ni < sp->i_end && ni < sched->graph.n_nodes; ni++) {
+                            const struct ggml_tensor * nd = sched->graph.nodes[ni];
+                            if (nd && !ggml_is_view_op(nd->op) && nd->op != GGML_OP_NONE) {
+                                trig = nd;
+                                break;
+                            }
+                        }
+                        const char * op_name = trig ? ggml_op_name(trig->op) : "VIEW/NONE";
+                        const char * t_name  = trig ? trig->name : "";
+                        const char * s0_type = (trig && trig->src[0]) ? ggml_type_name(trig->src[0]->type) : "-";
+                        const int    s0_cont = (trig && trig->src[0]) ? (int) ggml_is_contiguous(trig->src[0]) : 1;
+                        fprintf(stderr, "  split[%2d] %-8s nodes=%4d (%d..%d) inputs=%3d copy=%6.2fMB | first_op=%-20s s0=%-6s contig=%d name=%s\n",
+                                s, ggml_backend_name(sched->backends[sp->backend_id]),
+                                sp->i_end - sp->i_start, sp->i_start, sp->i_end,
+                                sp->n_inputs, (double) sp_copy_bytes / (1024.0 * 1024.0),
+                                op_name, s0_type, s0_cont, t_name);
+                    }
+                }
+                if (sched->n_splits > max_print) {
+                    fprintf(stderr, "  ... (%d more splits omitted; set LLAMA_TRAIN_PROF=2 to print all)\n", sched->n_splits - max_print);
+                }
+                fprintf(stderr, "[train_prof][sched] total_split_input_copy=%.2fMB\n", (double) total_copy_bytes / (1024.0 * 1024.0));
+            }
+        }
+    }
+
     return true;
 }
 
