@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from utils import *
 
@@ -90,6 +92,33 @@ def test_different_draft_min_draft_max():
         if last_content is not None:
             assert last_content == res.body["content"]
         last_content = res.body["content"]
+
+
+def test_ngram_cache_respects_draft_n_max():
+    # the ngram-cache drafter must not draft more than --spec-draft-n-max tokens per step
+    global server
+    server.model_draft = None
+    server.spec_type = "ngram-cache"
+    server.spec_draft_n_min = None
+    server.spec_draft_n_max = 2
+    server.server_metrics = True
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Once upon a time there was a cat. Once upon a time there was a cat. Once upon a time there was a cat.",
+        "temperature": 0.0,
+        "top_k": 1,
+        "n_predict": 64,
+    })
+    assert res.status_code == 200
+    res = server.make_request("GET", "/metrics")
+    assert res.status_code == 200
+    m = {}
+    for name in ("draft_tokens", "drafts"):
+        found = re.search(rf"^llamacpp:spec_decode_num_{name}_total (\S+)$", res.body, re.MULTILINE)
+        assert found is not None
+        m[name] = float(found.group(1))
+    assert m["drafts"] > 0
+    assert m["draft_tokens"] <= server.spec_draft_n_max * m["drafts"]
 
 
 def test_synth_is_deterministic():
