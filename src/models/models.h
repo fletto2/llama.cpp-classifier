@@ -1708,13 +1708,6 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
 
-    template <bool is_enc>
-    struct graph : public llm_graph_context {
-        graph(const llm_graph_params & params);
-
-        ggml_tensor * build_inp_embd_enc() const;
-    };
-
     // DSpine pre-write state of the last layer, read again by the lattice
     struct dspine_stash {
         ggml_tensor * raw = nullptr; // [n_embd, n_tokens]
@@ -1739,7 +1732,7 @@ struct llama_model_dflash : public llama_model_base {
         void          build_inject_ctx_mix();
         void          store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il);
         ggml_tensor * build_inp_tokens();
-        ggml_tensor * build_layers(ggml_tensor * inp_tokens, dspine_stash * dspine = nullptr);
+        ggml_tensor * build_layers(ggml_tensor * inp_tokens, ggml_tensor * inp_out_ids = nullptr, dspine_stash * dspine = nullptr);
         ggml_tensor * build_logits(ggml_tensor * cur);
         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
     };
@@ -1779,6 +1772,7 @@ struct llama_model_dflash : public llama_model_base {
     };
 
     // graph helpers shared by the backbones
+    static bool          is_draft_block(const llm_graph_context & g);
     static ggml_tensor * build_inject_inp(llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_tok_embd(const llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_lm_head(const llm_graph_context & g, const llama_model & model);
@@ -2058,6 +2052,10 @@ struct llama_model_exaone_moe : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+    };
+
+    struct graph_mtp : public llm_graph_context {
+        graph_mtp(const llm_graph_params & params);
     };
 
     llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;

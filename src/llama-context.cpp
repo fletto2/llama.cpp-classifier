@@ -421,6 +421,7 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_host_size = params.moe_cache_host_size;
 
     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -693,7 +694,7 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -1358,6 +1359,28 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+    }
+
+    // reserve one draft block per sequence so multi-slot draft heads (DSpark Markov, DFlash2 selector)
+    // are sized up front and visible to --fit (model.no_alloc())
+    if (!cparams.training && model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_block_size > 1) {
+        const uint32_t n_block_per_seq = std::min(model.hparams.dflash_block_size,
+                std::max<uint32_t>(1u, n_outputs_pp / n_seqs));
+        const uint32_t n_tokens_block = std::min(n_tokens, n_block_per_seq * n_seqs);
+        if (n_tokens_block > n_seqs && (n_tokens_block < n_tokens || model.hparams.dspark_f_rnn)) {
+            const uint32_t n_outputs_block = model.hparams.dspark_f_rnn ? 0 : n_tokens_block;
+            std::vector<size_t> block_sizes(backend_ptrs.size(), 0);
+            auto * gf = graph_reserve(n_tokens_block, n_seqs, n_outputs_block, mctx.get(),
+                    model.no_alloc(), model.no_alloc() ? block_sizes.data() : nullptr);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate compute draft block buffers");
+            }
+            if (model.no_alloc()) {
+                for (size_t i = 0; i < backend_buf_exp_size.size(); ++i) {
+                    backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], block_sizes[i]);
+                }
+            }
+        }
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -3806,7 +3829,8 @@ ggml_cgraph * llama_context::graph_build_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    gparams.is_reserve = true;
 
     res->reset();
 
@@ -3820,7 +3844,7 @@ ggml_cgraph * llama_context::graph_build_reserve(
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    GGML_ASSERT(n_outputs >= 1 || model.arch == LLM_ARCH_DFLASH);
 
     ggml_backend_sched_reset(sched.get());
 
@@ -3900,6 +3924,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.is_reserve  =*/ false,
     };
 }
 
@@ -4029,7 +4054,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+            if (next < e && !lctx->moe_cache->upload_experts(backend, src, dst, next*expert_size, (e - next)*expert_size)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
             e   += n;
@@ -4040,7 +4065,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(backend, src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
 
@@ -5054,6 +5079,10 @@ llama_test_moe_cache_borrow_info llama_context::moe_cache_borrow_info(ggml_backe
     return moe_cache ? moe_cache->borrow_info(dev) : llama_test_moe_cache_borrow_info{};
 }
 
+llama_test_moe_cache_host_info llama_context::moe_cache_host_info() const {
+    return moe_cache ? moe_cache->host_info() : llama_test_moe_cache_host_info{};
+}
+
 size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t dev) const {
     return moe_cache ? moe_cache->borrow_size(dev) : 0;
 }
@@ -5360,6 +5389,7 @@ llama_context_params llama_context_default_params() {
         /*.type_act                    =*/ GGML_TYPE_F32,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_cache_host_size         =*/ 0,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
@@ -6218,6 +6248,10 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     return ctx->moe_cache_borrow_info(dev);
+}
+
+llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx) {
+    return ctx->moe_cache_host_info();
 }
 
 size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {

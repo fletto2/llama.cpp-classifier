@@ -1346,6 +1346,7 @@ static const std::map<std::string, std::pair<llm_ffn_op_type, llm_ffn_op_type>> 
     { "swish",             { LLM_FFN_SWIGLU,    LLM_FFN_SILU } },
     { "swiglu",            { LLM_FFN_SWIGLU,    LLM_FFN_SWIGLU } },
     { "relu",              { LLM_FFN_REGLU,     LLM_FFN_RELU } },
+    { "relu2",             { LLM_FFN_RELU_SQR,  LLM_FFN_RELU_SQR } },
     { "reglu",             { LLM_FFN_REGLU,     LLM_FFN_REGLU } },
 };
 
@@ -3931,8 +3932,7 @@ bool llama_model_has_encoder(const llama_model * model) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
         case LLM_ARCH_COHERE_ASR_V2:
-        case LLM_ARCH_EAGLE3:
-        case LLM_ARCH_DFLASH:    return true;
+        case LLM_ARCH_EAGLE3:    return true;
         default:                 return false;
     }
 }

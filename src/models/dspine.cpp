@@ -182,7 +182,7 @@ llama_model_dflash::graph_dspine::graph_dspine(const llm_graph_params & params) 
     dspine_stash dspine;
 
     ggml_tensor * inp_tokens = build_inp_tokens();
-    ggml_tensor * cur        = build_layers(inp_tokens, &dspine);
+    ggml_tensor * cur        = build_layers(inp_tokens, nullptr, &dspine);
 
     build_logits(cur);
 
