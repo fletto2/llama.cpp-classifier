@@ -168,6 +168,13 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    if (n_compact > 0 || n_compact_mapped > 0) {
+        base["compact_n"]         = n_compact;
+        base["compact_dropped"]   = n_compact_dropped;
+        base["compact_decoded_n"] = n_compact_decoded;
+        base["compact_mapped_n"]  = n_compact_mapped;
+    }
+
     return base;
 }
 

@@ -158,6 +158,12 @@ struct llama_memory_i {
     // number of layers whose K/V are in the --kv-offload-dir file
     virtual uint32_t n_layers_in_file() const { return 0; }
 
+    // see llama_memory_seq_cells_pos(); -1 = layer il has no full-attention KV cache here
+    virtual int32_t seq_cells_pos(llama_seq_id seq_id, int32_t il, llama_pos * pos, int32_t n_cells) const {
+        GGML_UNUSED(seq_id); GGML_UNUSED(il); GGML_UNUSED(pos); GGML_UNUSED(n_cells);
+        return -1;
+    }
+
     //
     // state write/read
     //

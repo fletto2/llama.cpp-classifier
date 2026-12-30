@@ -162,6 +162,8 @@ public:
 
     uint32_t n_layers_in_file() const override;
 
+    int32_t seq_cells_pos(llama_seq_id seq_id, int32_t il, llama_pos * pos, int32_t n_cells) const override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;

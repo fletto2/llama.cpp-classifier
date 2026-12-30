@@ -17,6 +17,8 @@ add_library(${TARGET} STATIC
     server-decision.h
     server-classifier.cpp
     server-classifier.h
+    server-compact.cpp
+    server-compact.h
     server-lora-train.cpp
     server-lora-train.h
     server-context.cpp

@@ -882,6 +882,17 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Positions of the KV cells of a full-attention layer (used to map the cells of a cache view to token positions)
+    // Writes into pos[i] the position held by cell i of the stream of seq_id, or -1 if the cell does not hold seq_id,
+    // for i < n_cells. Returns the number of cells written, or -1 if layer il has no full-attention KV cache in this
+    // memory (sliding-window layers, recurrent layers, other cache types).
+    LLAMA_API int32_t llama_memory_seq_cells_pos(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                   int32_t il,
+                 llama_pos * pos,
+                   int32_t n_cells);
+
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 

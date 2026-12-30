@@ -76,6 +76,8 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
+    int32_t seq_cells_pos(llama_seq_id seq_id, int32_t il, llama_pos * pos, int32_t n_cells) const override;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     // state write/load

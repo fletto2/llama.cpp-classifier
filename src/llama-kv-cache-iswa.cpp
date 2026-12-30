@@ -152,6 +152,10 @@ llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_swa->seq_pos_max(seq_id);
 }
 
+int32_t llama_kv_cache_iswa::seq_cells_pos(llama_seq_id seq_id, int32_t il, llama_pos * pos, int32_t n_cells) const {
+    return kv_base->seq_cells_pos(seq_id, il, pos, n_cells);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_base->memory_breakdown();
     for (const auto & buft_size : kv_swa->memory_breakdown()) {
