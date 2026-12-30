@@ -1838,6 +1838,81 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_IMATRIX, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_CONTEXT_SHIFT"));
     add_opt(common_arg(
+        {"--ctx-compact-at"}, "P",
+        string_format("compact the context of a slot when it reaches P%% of n_ctx, keeping the units the last prompt positions attend to most; replaces context shift (default: %d = off)", params.ctx_compact.at),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 100) {
+                throw std::invalid_argument("--ctx-compact-at must be in [0, 100]");
+            }
+            params.ctx_compact.at = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ctx-compact-to"}, "Q",
+        string_format("keep Q%% of n_ctx after a compaction (default: %d)", params.ctx_compact.to),
+        [](common_params & params, int value) {
+            if (value <= 0 || value >= 100) {
+                throw std::invalid_argument("--ctx-compact-to must be in (0, 100)");
+            }
+            params.ctx_compact.to = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ctx-compact-window"}, "W",
+        string_format("number of last prompt positions whose attention scores the context (default: %d)", params.ctx_compact.window),
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("--ctx-compact-window must be positive");
+            }
+            params.ctx_compact.window = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ctx-compact-unit"}, "U",
+        string_format("unit kept or dropped as a whole: line (lines over 16 tokens split into 16-token chunks), word, chunk:N (default: %s)", params.ctx_compact.unit.c_str()),
+        [](common_params & params, const std::string & value) {
+            if (value != "line" && value != "word" && (value.rfind("chunk:", 0) != 0 || std::atoi(value.c_str() + 6) <= 0)) {
+                throw std::invalid_argument("--ctx-compact-unit must be line, word or chunk:N");
+            }
+            params.ctx_compact.unit = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ctx-compact-keep-turns"}, "N",
+        string_format("number of last user turns that are always kept (default: %d)", params.ctx_compact.keep_turns),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--ctx-compact-keep-turns must be >= 0");
+            }
+            params.ctx_compact.keep_turns = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ctx-compact-rank"}, "R",
+        string_format("rank the units by density (score per token), sum, or recent (drop-oldest, for comparisons) (default: %s)", params.ctx_compact.rank.c_str()),
+        [](common_params & params, const std::string & value) {
+            if (value != "density" && value != "sum" && value != "recent") {
+                throw std::invalid_argument("--ctx-compact-rank must be density, sum or recent");
+            }
+            params.ctx_compact.rank = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ctx-compact-map"},
+        {"--no-ctx-compact-map"},
+        string_format("map the original prefix of each compaction to its compacted tokens, so a client that resends the full history hits the prompt cache (default: %s)", params.ctx_compact.map ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.ctx_compact.map = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ctx-compact-log"}, "FNAME",
+        "append each compaction (kept and dropped spans with their scores) to FNAME as JSON lines",
+        [](common_params & params, const std::string & value) {
+            params.ctx_compact.log = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--chunks"}, "N",
         string_format("max number of chunks to process (default: %d, -1 = all)", params.n_chunks),
         [](common_params & params, int value) {

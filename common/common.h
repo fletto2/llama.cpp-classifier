@@ -483,6 +483,18 @@ struct lr_opt {
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
+// attention-scored context compaction (llama-server, --ctx-compact-*), off when at == 0
+struct common_params_ctx_compact {
+    int32_t     at         = 0;         // compact when the slot reaches this % of n_ctx (0 = off)
+    int32_t     to         = 50;        // keep this % of n_ctx
+    int32_t     window     = 32;        // last prompt positions used as queries for the scores
+    int32_t     keep_turns = 2;         // last user turns that are always kept
+    std::string unit       = "line";    // line | word | chunk:N
+    std::string rank       = "density"; // density | sum | recent (recent = drop-oldest, for comparisons)
+    std::string log;                    // file for the kept / dropped spans and their scores
+    bool        map        = true;      // map original prefixes to their compacted tokens for resent histories
+};
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
@@ -621,6 +633,7 @@ struct common_params {
     bool no_perf           = false; // disable performance metrics
     bool show_timings      = true;  // show timing information on CLI
     bool ctx_shift         = false; // context shift on infinite text generation
+    common_params_ctx_compact ctx_compact;
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
 

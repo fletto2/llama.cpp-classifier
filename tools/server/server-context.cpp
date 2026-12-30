@@ -6,6 +6,7 @@
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-classifier.h"
+#include "server-compact.h"
 #include "server-lora-train.h"
 #include "server-http.h"
 #include "server-task.h"
@@ -1248,6 +1249,7 @@ private:
 
     // classifier heads and LoRA training on the loaded model (--classifier, --lora-train)
     std::unique_ptr<server_classifier> classifier;
+    std::unique_ptr<server_compact>    compact; // --ctx-compact-at
     std::unique_ptr<server_lora_train> lora_train;
 
     // keeps the prompts for the next start, the idle slots included
@@ -1453,6 +1455,16 @@ private:
             // the backward pass reads the frozen weights through OUT_PROD, which repacked layouts do not support
             SRV_INF("%s", "--lora-train: disabling weight repacking\n");
             params_base.no_extra_bufts = true;
+        }
+
+        if (params_base.ctx_compact.at > 0) {
+            // the scores are read by an eval callback, it must be set when the context is created
+            if (!compact) {
+                compact = std::make_unique<server_compact>();
+            }
+            compact->params               = params_base.ctx_compact;
+            params_base.cb_eval           = server_compact::cb_eval;
+            params_base.cb_eval_user_data = compact.get();
         }
 
         llama_init = common_init_from_params(params_base);
@@ -2009,6 +2021,206 @@ private:
                 }
             }
         }
+
+        if (compact) {
+            const char * reason = nullptr;
+            if (mctx) {
+                reason = "multimodal input";
+            } else if (ctx_dft || spec) {
+                reason = "speculative decoding";
+            } else if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                reason = "the memory of this model cannot remove a part of a sequence (recurrent or hybrid)";
+            } else if (n_swa > 0) {
+                reason = "a sliding-window cache (use --swa-full)";
+            }
+            compact->enabled = false;
+            if (reason) {
+                SRV_WRN("--ctx-compact-at is not supported with %s, it will be disabled\n", reason);
+            } else {
+                compact->init(ctx_tgt, chat_params.tmpls.get(), params_base.use_jinja, params_base.default_template_kwargs,
+                              params_base.cpuparams.n_threads);
+            }
+        }
+
+        return true;
+    }
+
+    bool can_compact(const server_slot & slot) const {
+        return compact && compact->enabled && slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+               !slot.task->is_parent() && !slot.task->is_child() && slot.task->n_tokens_shared == 0 &&
+               slot.task->params.cache_prompt && !slot.task->is_stateless() && !slot.prompt.tokens.has_mtmd &&
+               !slot.task->tokens.has_mtmd && slot.alora_invocation_start <= 0 && !slot.shares_cells;
+    }
+
+    // --ctx-compact-at, new prompt: substitute mapped prefixes, then compact if the prompt reaches P% of n_ctx.
+    // The compacted tokens become the task's prompt; the normal prompt processing re-prefills them from the first
+    // dropped unit (the tokens before it are in the cache).
+    void compact_prompt(server_slot & slot) {
+        if (!can_compact(slot)) {
+            return;
+        }
+        auto & task = const_cast<server_task &>(*slot.task);
+
+        if ((int32_t) compact->n_fail.size() <= slot.id) {
+            compact->n_fail.resize(slot.id + 1, -1);
+        }
+        compact->n_fail[slot.id] = -1;
+
+        llama_tokens toks = task.tokens.get_text_tokens();
+        const int32_t n_mapped = compact->apply_map(toks);
+        if (n_mapped > 0) {
+            SLT_INF(slot, "compact: prefix map hit, prompt %d -> %zu tokens\n", task.n_tokens(), toks.size());
+            slot.stats.n_compact_mapped += n_mapped;
+            task.tokens = server_tokens(toks, false);
+        }
+
+        const int32_t n = (int32_t) toks.size();
+        if (n < compact->n_at(slot.n_ctx) || n < 2) {
+            return;
+        }
+
+        const int32_t n_win  = std::min(compact->params.window, n - 1);
+        const int32_t n_past = (int32_t) slot.prompt.tokens.get_common_prefix(task.tokens);
+
+        std::vector<double> score;
+        if (n <= slot.n_ctx) {
+            // one pass: the whole prompt in the memory, the window decoded with the capture
+            const int32_t start = std::min(n_past, n - n_win);
+
+            slot.prompt.tokens.keep_first(start);
+            slot.mem.seq_rm(slot.id, start, -1);
+
+            if (!compact->score(slot.id, toks, start, n - n_win, score)) {
+                SLT_WRN(slot, "%s", "compact: scoring failed, the prompt is processed as is\n");
+                slot.mem.seq_rm(slot.id, start, -1);
+                return;
+            }
+            slot.stats.n_compact_decoded += n - start;
+            slot.prompt.tokens.insert(llama_tokens(toks.begin() + start, toks.end()));
+        } else {
+            // the prompt does not fit: score the middle in chunks, each decoded after the kept prefix and followed by
+            // the kept tail (last turns and window) at consecutive positions; approximate, the tail sees one chunk
+            std::vector<int32_t> user_pos;
+            int32_t pe    = 1;
+            int32_t tail0 = n;
+            compact->bounds(toks, n_win, user_pos, pe, tail0);
+
+            const int32_t n_chunk = slot.n_ctx - pe - (n - tail0);
+            if (n_chunk < compact->params.window) {
+                return; // the kept parts alone do not fit, rejected by the caller
+            }
+
+            const int32_t start = std::min(n_past, pe);
+            slot.prompt.tokens.keep_first(start);
+            slot.mem.seq_rm(slot.id, start, -1);
+            if (!compact->decode(slot.id, toks, start, pe)) {
+                slot.mem.seq_rm(slot.id, start, -1);
+                return;
+            }
+            slot.prompt.tokens.insert(llama_tokens(toks.begin() + start, toks.begin() + pe));
+            slot.stats.n_compact_decoded += pe - start;
+
+            score.assign(n, 0.0);
+            for (int32_t c0 = pe; c0 < tail0; c0 += n_chunk) {
+                const int32_t c1 = std::min(c0 + n_chunk, tail0);
+
+                llama_tokens tmp(toks.begin(), toks.begin() + pe);
+                tmp.insert(tmp.end(), toks.begin() + c0,    toks.begin() + c1);
+                tmp.insert(tmp.end(), toks.begin() + tail0, toks.end());
+
+                std::vector<double> s;
+                const bool ok = compact->score(slot.id, tmp, pe, (int32_t) tmp.size() - n_win, s);
+                slot.mem.seq_rm(slot.id, pe, -1);
+                if (!ok) {
+                    SLT_WRN(slot, "%s", "compact: scoring failed, the prompt is processed as is\n");
+                    return;
+                }
+                slot.stats.n_compact_decoded += tmp.size() - pe;
+
+                for (int32_t i = 0; i < c1 - c0; ++i) {
+                    score[c0 + i] += s[pe + i];
+                }
+                for (int32_t i = 0; i < pe; ++i) {
+                    score[i] += s[i];
+                }
+                for (int32_t i = 0; i < n - tail0; ++i) {
+                    score[tail0 + i] += s[pe + (c1 - c0) + i];
+                }
+            }
+            SLT_INF(slot, "compact: prompt of %d tokens scored in chunks of %d tokens\n", n, n_chunk);
+        }
+
+        server_compact_result res;
+        if (!compact->select(toks, score, slot.n_ctx, n_win, slot.id, "prompt", res)) {
+            SLT_WRN(slot, "%s", "compact: nothing can be dropped (the kept turns fill the target)\n");
+            return;
+        }
+
+        slot.mem.seq_rm(slot.id, res.n_first_drop, -1);
+        slot.prompt.tokens.keep_first(std::min<size_t>(res.n_first_drop, slot.prompt.tokens.size()));
+        task.tokens = server_tokens(res.tokens, false);
+
+        slot.stats.n_compact++;
+        slot.stats.n_compact_dropped += res.n_dropped;
+    }
+
+    // --ctx-compact-at, during generation: re-decode the last W tokens to score, compact, re-prefill here.
+    // Returns true if the slot was compacted.
+    bool compact_generation(server_slot & slot) {
+        if (!can_compact(slot) || slot.state != SLOT_STATE_GENERATING) {
+            return false;
+        }
+        const int32_t n = slot.prompt.n_tokens();
+        if (n < std::min(compact->n_at(slot.n_ctx), slot.n_ctx - 1) || n < 2) {
+            return false;
+        }
+        if ((int32_t) compact->n_fail.size() <= slot.id) {
+            compact->n_fail.resize(slot.id + 1, -1);
+        }
+        int32_t & n_fail = compact->n_fail[slot.id];
+        if (n_fail >= 0 && n < n_fail + compact->params.window && n + 1 < slot.n_ctx) {
+            return false;
+        }
+
+        const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
+        const int32_t n_win = std::min(compact->params.window, n - 1);
+
+        slot.mem.seq_rm(slot.id, n - n_win, -1);
+
+        std::vector<double> score;
+        server_compact_result res;
+        const bool scored = compact->score(slot.id, toks, n - n_win, n - n_win, score);
+        slot.stats.n_compact_decoded += n_win;
+        if (!scored || !compact->select(toks, score, slot.n_ctx, n_win, slot.id, "generation", res)) {
+            SLT_WRN(slot, "%s", scored ? "compact: nothing can be dropped (the kept turns fill the target)\n" :
+                                         "compact: scoring failed\n");
+            n_fail = n;
+            if (!scored) {
+                // the window may be partly decoded: decode it again so the memory matches the tokens
+                slot.mem.seq_rm(slot.id, n - n_win, -1);
+                if (!compact->decode(slot.id, toks, n - n_win, n)) {
+                    send_error(slot, "context compaction failed", ERROR_TYPE_SERVER);
+                    slot.release();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        slot.mem.seq_rm(slot.id, res.n_first_drop, -1);
+        if (!compact->decode(slot.id, res.tokens, res.n_first_drop, (int32_t) res.tokens.size())) {
+            send_error(slot, "context compaction failed", ERROR_TYPE_SERVER);
+            slot.release();
+            return true;
+        }
+        slot.stats.n_compact_decoded += res.tokens.size() - res.n_first_drop;
+
+        slot.prompt.tokens.keep_first(res.n_first_drop);
+        slot.prompt.tokens.insert(llama_tokens(res.tokens.begin() + res.n_first_drop, res.tokens.end()));
+
+        slot.stats.n_compact++;
+        slot.stats.n_compact_dropped += res.n_dropped;
+        n_fail = -1;
 
         return true;
     }
@@ -4566,6 +4778,9 @@ private:
                 // TTS and realtime conversation slots drive their own decode loop, never enter the shared batch
                 return;
             }
+            if (compact && compact_generation(slot)) {
+                return; // compacted (or released on error), replaces the context shift
+            }
             if (slot.state == SLOT_STATE_GENERATING && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
                 if (!params_base.ctx_shift) {
                     // this check is redundant (for good)
@@ -4900,6 +5115,10 @@ private:
                                 return;
                             }
                         } else {
+                            if (compact) {
+                                compact_prompt(slot);
+                            }
+
                             if (slot.task->n_tokens() >= slot.n_ctx) {
                                 send_error(slot,
                                            string_format("request (%d tokens) exceeds the available context size (%d "

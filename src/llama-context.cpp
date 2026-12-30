@@ -6010,6 +6010,19 @@ llama_pos llama_memory_seq_pos_max(
     return mem->seq_pos_max(seq_id);
 }
 
+int32_t llama_memory_seq_cells_pos(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+               int32_t il,
+             llama_pos * pos,
+               int32_t n_cells) {
+    if (!mem || !pos || n_cells <= 0) {
+        return -1;
+    }
+
+    return mem->seq_cells_pos(seq_id, il, pos, n_cells);
+}
+
 bool llama_memory_can_shift(llama_memory_t mem) {
     if (!mem) {
         return false;

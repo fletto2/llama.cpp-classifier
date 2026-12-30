@@ -472,6 +472,12 @@ struct server_slot_stats {
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
 
+    // context compaction (--ctx-compact-at)
+    uint64_t n_compact         = 0; // compactions in this task
+    uint64_t n_compact_dropped = 0; // tokens dropped by them
+    uint64_t n_compact_decoded = 0; // tokens decoded to score (and, during generation, to re-prefill)
+    uint64_t n_compact_mapped  = 0; // tokens removed from the prompt by the prefix map of earlier compactions
+
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
     int64_t t_start       = 0;

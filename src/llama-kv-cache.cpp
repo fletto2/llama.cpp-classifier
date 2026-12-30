@@ -895,6 +895,24 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
     return cells.seq_pos_max(seq_id);
 }
 
+int32_t llama_kv_cache::seq_cells_pos(llama_seq_id seq_id, int32_t il, llama_pos * pos, int32_t n_cells) const {
+    if (swa_type != LLAMA_SWA_TYPE_NONE || map_layer_ids.find(il) == map_layer_ids.end()) {
+        return -1;
+    }
+
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    const auto & cells = other ? other->v_cells[other->seq_to_stream[seq_id]] : v_cells[seq_to_stream[seq_id]];
+
+    const int32_t n = std::min<int32_t>(n_cells, (int32_t) cells.size());
+    for (int32_t i = 0; i < n; ++i) {
+        pos[i] = !cells.is_empty(i) && cells.seq_has(i, seq_id) ? cells.pos_get(i) : -1;
+    }
+
+    return n;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
 

@@ -192,6 +192,10 @@ uint32_t llama_memory_hybrid::n_layers_in_file() const {
     return mem_attn->n_layers_in_file();
 }
 
+int32_t llama_memory_hybrid::seq_cells_pos(llama_seq_id seq_id, int32_t il, llama_pos * pos, int32_t n_cells) const {
+    return mem_attn->seq_cells_pos(seq_id, il, pos, n_cells);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = mem_attn->memory_breakdown();
     for (const auto & buft_size : mem_recr->memory_breakdown()) {
