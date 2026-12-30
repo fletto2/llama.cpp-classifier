@@ -888,6 +888,11 @@ void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
         opt_ctx->build_type = GGML_OPT_BUILD_TYPE_FORWARD;
     }
 
+    static const int train_prof = []() {
+        const char * e = getenv("LLAMA_TRAIN_PROF");
+        return e ? atoi(e) : 0;
+    }();
+    const int64_t t_prof_build0 = train_prof >= 1 ? ggml_time_us() : 0;
     if (!opt_ctx->static_graphs) {
         ggml_opt_build(opt_ctx);
 
@@ -945,7 +950,32 @@ void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
         opt_ctx->allocated_graph_copy = graph;
     }
 
+    const int64_t t_prof_alloc0 = train_prof >= 1 ? ggml_time_us() : 0;
     ggml_backend_sched_alloc_graph(opt_ctx->backend_sched, opt_ctx->allocated_graph_copy);
+    if (train_prof >= 1) {
+        const int64_t t_prof_alloc1 = ggml_time_us();
+        const int n_fwd = opt_ctx->gf ? opt_ctx->gf->n_nodes : 0;
+        const int n_tot = opt_ctx->allocated_graph_copy ? opt_ctx->allocated_graph_copy->n_nodes : 0;
+        int n_out_prod = 0, n_mul_mat = 0, n_opt_step = 0;
+        if (opt_ctx->allocated_graph_copy) {
+            for (int i = 0; i < n_tot; ++i) {
+                const enum ggml_op op = opt_ctx->allocated_graph_copy->nodes[i]->op;
+                if (op == GGML_OP_OUT_PROD) n_out_prod++;
+                else if (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID) n_mul_mat++;
+                else if (op == GGML_OP_OPT_STEP_ADAMW || op == GGML_OP_OPT_STEP_SGD) n_opt_step++;
+            }
+        }
+        static int64_t prof_alloc_calls = 0;
+        prof_alloc_calls++;
+        if (prof_alloc_calls <= 5 || prof_alloc_calls % 10 == 0) {
+            fprintf(stderr, "[train_prof][opt_alloc] call=%" PRId64 " type=%d opt_build=%.2fms sched_alloc=%.2fms | nodes=%d (fwd=%d bwd+opt=%d) mul_mat=%d out_prod=%d opt_step=%d splits=%d\n",
+                    prof_alloc_calls, (int) opt_ctx->build_type,
+                    (t_prof_alloc0 - t_prof_build0) / 1000.0,
+                    (t_prof_alloc1 - t_prof_alloc0) / 1000.0,
+                    n_tot, n_fwd, n_tot - n_fwd, n_mul_mat, n_out_prod, n_opt_step,
+                    ggml_backend_sched_get_n_splits(opt_ctx->backend_sched));
+        }
+    }
     opt_ctx->allocated_graph = graph;
 
     opt_ctx->eval_ready = true;
