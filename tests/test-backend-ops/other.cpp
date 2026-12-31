@@ -2813,7 +2813,7 @@ struct test_acc : public test_case {
         ggml_set_name(a, "a");
 
         ggml_tensor * b;
-        if (stride_dim == 1 || stride_dim == 2 || stride_dim == 3) {
+        if (stride_dim == 0 || stride_dim == 1 || stride_dim == 2 || stride_dim == 3) {
             // Create a larger tensor and take a view at a non-zero offset.
             // This tests that the backend correctly handles b's data offset
             std::array<int64_t, 4> ne_b_pad = {ne_b[0], ne_b[1], ne_b[2], ne_b[3]};
@@ -4953,6 +4953,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {256, 16, 2, 3}, 1));
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {128, 16, 2, 3}, 2));
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {64, 16, 2, 3}, 3));
+    // stride_dim 0: b is a column slice of a wider tensor (the Q/K/V slice of a fused gradient in a training graph)
+    test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {128, 16, 2, 3}, 0));
+    test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {2048, 512, 1, 1}, {2048, 512, 1, 1}, 0));
 
     test_cases.emplace_back(new test_pad());
     test_cases.emplace_back(new test_pad(GGML_TYPE_F32, {33, 17, 2, 1}, 4, 3, true)); // circular

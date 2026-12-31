@@ -4155,9 +4155,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_POOL_2D:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_ACC:
-            // TODO: extend support like so:
-            //return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]);
-            return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+            // src1 may be strided (the kernel takes its strides): the backward pass accumulates into Q/K/V slices of a
+            // fused gradient through such views, which otherwise put one CPU split per layer into LoRA training graphs
+            return ggml_is_contiguous(op->src[0]) &&
+                op->src[1]->nb[0] % sizeof(float) == 0 && op->src[1]->nb[1] % sizeof(float) == 0 &&
+                op->src[1]->nb[2] % sizeof(float) == 0 && op->src[1]->nb[3] % sizeof(float) == 0;
         case GGML_OP_SUM:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguously_allocated(op->src[0]);
         case GGML_OP_TOP_K:
