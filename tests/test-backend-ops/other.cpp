@@ -2821,11 +2821,11 @@ struct test_acc : public test_case {
             ggml_tensor * b_pad = ggml_new_tensor(ctx, type, 4, ne_b_pad.data());
             ggml_set_param(b_pad);
             ggml_set_name(b_pad, "b_pad");
-            // View that skips the first row, so b has a non-zero byte offset
+            // View that skips the first row (or, for stride_dim 0, the first column), so b has a non-zero byte offset
             b = ggml_view_4d(ctx, b_pad,
                 ne_b[0], ne_b[1], ne_b[2], ne_b[3],
                 b_pad->nb[1], b_pad->nb[2], b_pad->nb[3],
-                b_pad->nb[1]);
+                stride_dim == 0 ? b_pad->nb[0] : b_pad->nb[1]);
         } else {
             b = ggml_new_tensor(ctx, type, 4, ne_b.data());
             ggml_set_param(b);
