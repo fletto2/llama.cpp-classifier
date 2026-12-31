@@ -22,7 +22,7 @@ This is [llama.cpp](https://github.com/ggml-org/llama.cpp), kept in sync with up
 - **GAUSS8D** (ggml type 152): a 2.5-bit vector-quantized type with its own encoder (`llama-quantize GAUSS8D`), CPU and CUDA paths; and a converter for `.basalt` packs. See [GAUSS8D and Basalt packs](#gauss8d-and-basalt-packs).
 - **Per-token sparse FFN on the CPU** (`--ffn-sparse`): per-layer predictors choose the FFN units to compute for each decoded token. See [Sparse FFN](#sparse-ffn---ffn-sparse).
 - **Context compaction in llama-server** (`--ctx-compact-at P --ctx-compact-to Q`, off by default): when a slot's context reaches P% of `n_ctx`, it keeps the lines that the newest prompt tokens attend to most and drops the rest, instead of shifting out the oldest text. See [Context compaction](#context-compaction---ctx-compact-).
-- **Training profiler** (`LLAMA_TRAIN_PROF=1` or `2`): per-step time breakdown of `llama-finetune` and server LoRA training, and the scheduler's backend splits. See [Training profiler](#training-profiler-llama_train_prof).
+- **Training profiler** (`LLAMA_TRAIN_PROF=1` or `2`): per-step time breakdown of `llama-finetune` and server LoRA training, and the scheduler's backend splits. See [Training profiler](#training-profiler-llama_train_prof), with the CUDA `ACC` fix and the opt-in F16 `OUT_PROD` (`GGML_CUDA_OUTPROD_F16`, 1.19x to 1.59x faster LoRA training) it led to.
 - **Training checkpoints:** optimizer state saved and resumed bit-identically (`llama-finetune --save-every/--opt-state/--resume`; `save_every` and `resume` in `POST /lora/train`).
 - **Old NVIDIA cards:** fp32 matrix-vector kernels and a faster dp4a emulation for GPUs without dp4a (Kepler, Maxwell, GP100), CUDA fusion on the Tesla P100, and build scripts for the Tesla K80 (CUDA 11.4, GCC 11). See [Other changes](#other-changes).
 - **Smaller changes:** fixes to the server's `ngram-cache` drafter, Q8_1 input reuse and a per-fusion switch in CUDA, per-layer FFN widths for `qwen3`, BitNet input norms for `gemma3`, `llama-probe`, and a Vulkan `mul_mmq` fix. See [Other changes](#other-changes).
@@ -503,6 +503,22 @@ and optimizer; `MUL_MAT`, `OUT_PROD`, `OPT_STEP`), and once per graph topology t
 backend, its first op and the bytes copied between backends. `LLAMA_TRAIN_PROF=2` prints every split. Unset, nothing
 is printed or timed. Example (Tesla P100, 1.7B Q8_0 base, rank 16, context 512): 610 tokens/s, 92% of the step in
 evaluation, and 58 splits that copy 646 MB between GPU and CPU per step.
+
+Two training speed-ups came out of it:
+
+- **CUDA `ACC` with a strided second operand.** The backward pass of the fused Q/K/V projection accumulates the
+  Q, K and V gradients into column slices of one tensor. CUDA used to refuse that `ACC`, so it ran on the CPU, with a
+  device-host round trip per layer. It now runs on the GPU: 58 splits become 2, the copies drop from 646 to 310 MB per
+  step, and training is 1.09x faster on the P100 (1.03x on the T4), with bit-identical losses.
+- **F16 `OUT_PROD` for a quantized base model (opt-in, `GGML_CUDA_OUTPROD_F16`).** The input gradient of a frozen,
+  quantized weight was an FP32 GEMM, the largest single item in a LoRA step: 40% of GPU time on the P100 and 52% on
+  the T4. `GGML_CUDA_OUTPROD_F16=1` dequantizes the weight to F16, scales the gradient by a power of two (its largest
+  value lands in [0.5, 1), so small values don't underflow and sums don't overflow) and runs an FP16 GEMM.
+  `=2` keeps FP32 accumulation, which tensor cores do at full speed on Volta and newer.
+  `GGML_CUDA_OUTPROD_F16_KC=N` sums the reduction in F32 every N rows; it measured slower, without a gain beyond noise.
+  Measured on a 1.7B Q8_0 base, rank 16, context 512, 32 steps: mode 1 is 1.19x faster on the P100 and 1.59x on the
+  T4; mode 2 is 1.00x and 1.50x. The losses differ from FP32 by up to 0.0045 per step, inside the 0.0036 to 0.0053
+  spread that changing only the LoRA seed gives in FP32. Off by default.
 
 ## Other changes
 
