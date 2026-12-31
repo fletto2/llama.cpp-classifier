@@ -1326,6 +1326,66 @@ static void test_filters(testing & t) {
         "123"
     );
 
+    test_template(t, "sort with multiple attributes",
+        "{{ items|sort(attribute='g,name')|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "q"}, {"g", "m"}}),
+            json({{"name", "r"}, {"g", "k"}}),
+            json({{"name", "p"}, {"g", "m"}}),
+        })}},
+        "rpq"
+    );
+
+    test_template(t, "sort with multiple attributes reverse",
+        "{{ items|sort(attribute='g,name', reverse=true)|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "p"}, {"g", "m"}}),
+            json({{"name", "r"}, {"g", "k"}}),
+            json({{"name", "q"}, {"g", "m"}}),
+        })}},
+        "qpr"
+    );
+
+    test_template(t, "sort with multiple dotted attributes",
+        "{{ items|sort(attribute='f.g,f.name')|join(attribute='f.name') }}",
+        {{"items", json::array({
+            json({{"f", {{"name", "r"}, {"g", 2}}}}),
+            json({{"f", {{"name", "q"}, {"g", 2}}}}),
+            json({{"f", {{"name", "s"}, {"g", 1}}}}),
+        })}},
+        "sqr"
+    );
+
+    test_template(t, "sort with multiple attributes case insensitive",
+        "{{ items|sort(attribute='g,name')|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "b"}, {"g", "M"}}),
+            json({{"name", "a"}, {"g", "m"}}),
+            json({{"name", "C"}, {"g", "m"}}),
+        })}},
+        "abC"
+    );
+
+    test_template(t, "sort with multiple attributes case sensitive",
+        "{{ items|sort(attribute='g,name', case_sensitive=true)|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "b"}, {"g", "M"}}),
+            json({{"name", "a"}, {"g", "m"}}),
+            json({{"name", "C"}, {"g", "m"}}),
+        })}},
+        "bCa"
+    );
+
+    // g is not equal, so name must not be used
+    test_template(t, "sort with multiple attributes not equal",
+        "{{ items|sort(attribute='g,name')|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "b"}, {"g", json::array({2})}}),
+            json({{"name", "a"}, {"g", json::array({3})}}),
+        })}},
+        "ba"
+    );
+
     test_template(t, "sort with numeric attribute",
         "{{ items|sort(attribute=0)|join(attribute=1) }}",
         {{"items", json::array({
@@ -1511,6 +1571,30 @@ static void test_filters(testing & t) {
         "fallback"
     );
 
+    test_template(t, "default with undefined fallback",
+        "{{ x|default(y) is undefined }}{{ x|default is undefined }}",
+        json::object(),
+        "TrueFalse"
+    );
+
+    test_template(t, "default with keyword argument",
+        "{{ y|default(default_value='fallback') }}",
+        json::object(),
+        "fallback"
+    );
+
+    test_template(t, "default without fallback",
+        "[{{ y|default }}][{{ y|d }}]",
+        json::object(),
+        "[][]"
+    );
+
+    test_template(t, "default without fallback keeps value",
+        "{{ x|default }} {{ n|default }}",
+        {{"x", "actual"}, {"n", 0}},
+        "actual 0"
+    );
+
     test_template(t, "default (d alias) with falsy value",
         "{{ ''|d('fallback', true) }}",
         json::object(),
@@ -1674,6 +1758,12 @@ static void test_filters(testing & t) {
         "{{ data|indent(width='>>>>') }}",
         {{ "data", "foo\nbar" }},
         "foo\n>>>>bar"
+    );
+
+    test_template(t, "indent with zero and negative width",
+        "{{ data|indent(0) }}|{{ data|indent(-1) }}|{{ data|indent(width=-5, first=true, blank=true) }}",
+        {{ "data", "foo\n\nbar" }},
+        "foo\n\nbar|foo\n\nbar|foo\n\nbar"
     );
 
     test_template(t, "chained filters",

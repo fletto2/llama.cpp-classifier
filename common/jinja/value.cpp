@@ -46,6 +46,21 @@ value func_args::get_kwarg_or_pos(const std::string & key, size_t pos) const {
     return val;
 }
 
+value func_args::get_kwarg_or_pos(const std::string & key, size_t pos, value default_val) const {
+    for (const auto & arg : args) {
+        if (is_val<value_kwarg>(arg)) {
+            auto * kwarg = cast_val<value_kwarg>(arg);
+            if (kwarg->key == key) {
+                return kwarg->val;
+            }
+        }
+    }
+    if (pos < count() && !is_val<value_kwarg>(args[pos])) {
+        return args[pos];
+    }
+    return default_val;
+}
+
 value func_args::get_pos(size_t pos) const {
     if (count() > pos) {
         return args[pos];
@@ -382,6 +397,24 @@ static value get_attribute(value val, const value & attr, value & default_val) {
     return val;
 }
 
+// like in jinja2, a string attribute can be a comma-separated list
+// example: items | sort(attribute="age,name")
+static std::vector<value> split_attributes(const value & attr) {
+    if (!is_val<value_string>(attr)) {
+        return { attr };
+    }
+    std::vector<value> result;
+    const std::string list = attr->as_string().str();
+    size_t start = 0;
+    size_t end;
+    do {
+        end = list.find(',', start);
+        result.push_back(mk_val<value_string>(list.substr(start, end - start)));
+        start = end + 1;
+    } while (end != std::string::npos);
+    return result;
+}
+
 template<bool is_reject, bool lookup_attr>
 static value select_or_reject(const func_args & args) {
     // example: array | select("odd") -> test_is_odd(item)
@@ -433,13 +466,15 @@ static value select_or_reject(const func_args & args) {
 }
 
 static value default_value(const func_args & args) {
-    args.ensure_count(2, 3);
-    value val_check = args.get_kwarg_or_pos("boolean", 2);
+    args.ensure_count(1, 3);
+    value val         = args.get_pos(0);
+    value val_default = args.get_kwarg_or_pos("default_value", 1, mk_val<value_string>(""));
+    value val_check   = args.get_kwarg_or_pos("boolean",       2);
     bool check_bool = val_check->as_bool(); // undefined == false
     bool no_value = check_bool
-        ? (!args.get_pos(0)->as_bool())
-        : (args.get_pos(0)->is_undefined() || args.get_pos(0)->is_none());
-    return no_value ? args.get_pos(1) : args.get_pos(0);
+        ? (!val->as_bool())
+        : (val->is_undefined() || val->is_none());
+    return no_value ? val_default : val;
 }
 
 static value toobject(const func_args & args) {
@@ -1176,7 +1211,10 @@ const func_builtins & value_string_t::get_builtins() const {
             }
             std::string indent;
             if (is_val<value_int>(val_width)) {
-                indent.assign(val_width->as_int(), ' ');
+                const int64_t width = val_width->as_int();
+                if (width > 0) {
+                    indent.assign(static_cast<size_t>(width), ' ');
+                }
             } else if (is_val<value_string>(val_width)) {
                 indent = val_width->as_string().str();
             } else {
@@ -1442,17 +1480,24 @@ const func_builtins & value_array_t::get_builtins() const {
             const bool reverse = val_reverse->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             std::vector<value> arr = val->as_array(); // copy
+            const std::vector<value> attrs = split_attributes(attribute);
+            const value_compare_op op = reverse ? value_compare_op::gt : value_compare_op::lt;
             std::stable_sort(arr.begin(), arr.end(), [&](const value & a, const value & b) {
-                value val_a = a;
-                value val_b = b;
-                if (!attribute->is_undefined()) {
-                    val_a = get_attribute(a, attribute, undef);
-                    val_b = get_attribute(b, attribute, undef);
+                for (const auto & attr : attrs) {
+                    value val_a = a;
+                    value val_b = b;
+                    if (!attr->is_undefined()) {
+                        val_a = get_attribute(a, attr, undef);
+                        val_b = get_attribute(b, attr, undef);
+                    }
+                    val_a = normalize_case(val_a, case_sensitive);
+                    val_b = normalize_case(val_b, case_sensitive);
+                    if (!value_compare(val_a, val_b, value_compare_op::eq)) {
+                        return value_compare(val_a, val_b, op);
+                    }
+                    // equal, try the next attribute
                 }
-                return value_compare(
-                    normalize_case(val_a, case_sensitive),
-                    normalize_case(val_b, case_sensitive),
-                    reverse ? value_compare_op::gt : value_compare_op::lt);
+                return false;
             });
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
