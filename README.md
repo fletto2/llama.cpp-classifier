@@ -20,9 +20,11 @@ This is [llama.cpp](https://github.com/ggml-org/llama.cpp), kept in sync with up
 - **qwen4exp n-gram (PLE) table work:** a domain-cut table (kept rows plus a per-head fallback block), a hot-row layout with load warm-up and batch look-ahead (`llama-ple-hotpack`), and merged input tokens that the table reads as their pieces. See [qwen4exp PLE table](#qwen4exp-ple-table).
 - **NVFP4 K/V cache and a tiered KV cache** (`-ctk nvfp4 -ctv nvfp4`; `--kv-tier-window N --kv-host-type`): recent tokens in a full-precision device tier, older ones in a low-bit host tier. See [KV cache: NVFP4 and tiers](#kv-cache-nvfp4-and-tiers).
 - **GAUSS8D** (ggml type 152): a 2.5-bit vector-quantized type with its own encoder (`llama-quantize GAUSS8D`), CPU and CUDA paths; and a converter for `.basalt` packs. See [GAUSS8D and Basalt packs](#gauss8d-and-basalt-packs).
-- **Per-token sparse FFN on the CPU** (`--ffn-sparse`): per-layer predictors choose the FFN units to compute for each decoded token. See [Sparse FFN](#sparse-ffn-ffn-sparse).
+- **Per-token sparse FFN on the CPU** (`--ffn-sparse`): per-layer predictors choose the FFN units to compute for each decoded token. See [Sparse FFN](#sparse-ffn---ffn-sparse).
+- **Context compaction in llama-server** (`--ctx-compact-at P --ctx-compact-to Q`, off by default): when a slot's context reaches P% of `n_ctx`, it keeps the lines that the newest prompt tokens attend to most and drops the rest, instead of shifting out the oldest text. See [Context compaction](#context-compaction---ctx-compact-).
+- **Training profiler** (`LLAMA_TRAIN_PROF=1` or `2`): per-step time breakdown of `llama-finetune` and server LoRA training, and the scheduler's backend splits. See [Training profiler](#training-profiler-llama_train_prof).
 - **Training checkpoints:** optimizer state saved and resumed bit-identically (`llama-finetune --save-every/--opt-state/--resume`; `save_every` and `resume` in `POST /lora/train`).
-- **Old NVIDIA cards:** fp32 matrix-vector kernels and a faster dp4a emulation for GPUs without dp4a (Kepler, Maxwell, GP100).
+- **Old NVIDIA cards:** fp32 matrix-vector kernels and a faster dp4a emulation for GPUs without dp4a (Kepler, Maxwell, GP100), CUDA fusion on the Tesla P100, and build scripts for the Tesla K80 (CUDA 11.4, GCC 11). See [Other changes](#other-changes).
 - **Smaller changes:** fixes to the server's `ngram-cache` drafter, Q8_1 input reuse and a per-fusion switch in CUDA, per-layer FFN widths for `qwen3`, BitNet input norms for `gemma3`, `llama-probe`, and a Vulkan `mul_mmq` fix. See [Other changes](#other-changes).
 
 Everything else is unchanged upstream code. For building, models, tools and the full documentation, see the [official llama.cpp README](https://github.com/ggml-org/llama.cpp/blob/master/README.md).
@@ -228,6 +230,8 @@ Training runs in its own context, one optimizer step per server-loop iteration.
 
 `GET /lora/train` lists the jobs (step, losses, adapter id). `POST /lora/train/cancel` with `{"id": n}` cancels one.
 
+Per-job limits, checked before a job starts: `--lora-train-max-steps` (optimizer steps, windows × epochs, default 10000), `--lora-train-max-rank` (128), `--lora-train-max-ctx` (training `n_ctx`, 4096) and `--lora-train-max-tokens` (training data per request, 4194304).
+
 With `--lora-train`, weight repacking is turned off.
 
 Recurrent, hybrid (SSM / DeltaNet), MoE and diffusion models are rejected: some of their ops have no backward pass.
@@ -383,6 +387,10 @@ is the source fork's greedy placeholder, so usable files come from an offline en
 offer these types. The qwen4exp architecture is listed for Hadamard-rotation verification, and a PLE table given with
 `--ple` must match the model's keys and shape. To make room, IQ3_K / IQ3_KS moved from 144 / 145 to 150 / 151.
 
+CUDA switches for A/B tests: `GGML_CUDA_TQ_MMQ=0` sends trellis matrix-matrix products to dequantization + BLAS instead
+of MMQ; `GGML_CUDA_TQ_MMVQ_ROWS=0` turns off the small-K matrix-vector configuration that Turing and newer use for these
+types when the row count divides evenly.
+
 Also from that fork and from [halo-box/strix-llama.cpp](https://github.com/halo-box/strix-llama.cpp): freed KV-cache
 cells are zeroed (after in-flight graphs finish), and the CUDA `MUL_MAT_ID` fallback counts on the host.
 
@@ -458,6 +466,44 @@ decode batches (up to `--ffn-sparse-max-tokens`) two CPU ops compute only the FF
 Qwen3-1.7B-Base F16, keep 0.5 from layer 20: perplexity x1.011. Needs gate / up weights in CPU memory
 (`--no-repack`) and no weight scales or down bias. Also supports gated-ReLU Qwen3 files.
 
+## Context compaction (`--ctx-compact-*`)
+
+Off by default; with the options unset, output is token-identical to a build without them. When a slot's context
+reaches `--ctx-compact-at P` percent of `n_ctx`, the server scores every earlier token by the attention it receives from
+the last `--ctx-compact-window W` prompt tokens (default 32), summed over heads and full-attention layers, and keeps the
+highest-scoring units by score per token until `--ctx-compact-to Q` percent of `n_ctx` is filled. The weights are
+recomputed for the window queries only, so flash attention stays on. It replaces context shift for the slot.
+
+- Units (`--ctx-compact-unit`): `line` (default; lines longer than 16 tokens are split into 16-token chunks), `word`
+  or `chunk:N`. Units are never split, and role markers are never dropped.
+- Always kept: the first token, the system message and tool definitions (found through the chat template's message
+  delimiters), the last `--ctx-compact-keep-turns` turns (default 2) and the window.
+- `--ctx-compact-rank density|sum|recent`: score per token (default), plain sum, or drop-oldest for comparisons.
+- The kept text is re-prefilled; the unchanged prefix comes from the prompt cache. A prompt longer than `n_ctx` is
+  scored in chunks.
+- Clients that resend the whole history every turn: a map from the original prefix to its compacted tokens
+  (`--ctx-compact-map`, on by default) keeps the prefix cache hitting. With the map, each compaction is final: a span
+  dropped against an unrelated window does not come back when a later question needs it. `--no-ctx-compact-map`
+  re-scores the full history every turn (about 4× the decoded tokens in our test).
+- Response `timings` report `compact_n`, `compact_dropped`, `compact_decoded_n` and `compact_mapped_n` when a
+  compaction or a map hit happened; `--ctx-compact-log FILE` writes the kept and dropped spans with their scores as
+  JSON lines.
+- Turned off with a warning for multimodal models, speculative decoding, recurrent and hybrid memory, and
+  sliding-window caches without `--swa-full`.
+
+Test (CPU, Qwen3-0.6B Q8_0, `-c 2048`, a fact planted early in a long chat, question in the turn that triggers
+compaction): the attention score kept the fact in 3 of 3 setups (one pass, chunked, during generation), drop-oldest
+in 0 of 3; plain context shift fails once a resent prompt exceeds `n_ctx`. Not yet tested on GPU or with parallel slots.
+
+## Training profiler (`LLAMA_TRAIN_PROF`)
+
+`LLAMA_TRAIN_PROF=1` prints, for every training step of `llama-finetune` and of server LoRA training, the wall time
+split into graph build, allocation, label upload and evaluation, tokens per second, node counts (forward, backward
+and optimizer; `MUL_MAT`, `OUT_PROD`, `OPT_STEP`), and once per graph topology the scheduler's split table: each split's
+backend, its first op and the bytes copied between backends. `LLAMA_TRAIN_PROF=2` prints every split. Unset, nothing
+is printed or timed. Example (Tesla P100, 1.7B Q8_0 base, rank 16, context 512): 610 tokens/s, 92% of the step in
+evaluation, and 58 splits that copy 646 MB between GPU and CPU per step.
+
 ## Other changes
 
 - **`ngram-cache` speculative drafter in llama-server:** the context cache is reset per request (a slot used to keep
@@ -479,7 +525,16 @@ Qwen3-1.7B-Base F16, keep 0.5 from layer 20: perplexity x1.011. Needs gate / up 
   The server rejects a state from a job with other settings.
 - **Old NVIDIA GPUs:** fp32 matrix-vector kernels for Q8_0, Q4_0 and K-quants on Kepler / Maxwell / GP100 (no dp4a),
   a dp4a emulation built on `vmad` that is 10-15% faster there, and classic batched SGEMM below compute 5.0. On sm_60+,
-  Q3_K uses MMVQ (`GGML_CUDA_KEPLER_Q3K` restores the fp32 kernel).
+  Q3_K uses MMVQ; `GGML_CUDA_KEPLER_Q3K` sends it to the fp32 kernel instead, which on sm_60 is a shared-memory staged
+  variant (`GGML_CUDA_NO_KEPLER_Q3K_STAGED` for the plain one). Switches for A/B tests in one build:
+  `GGML_CUDA_NO_KEPLER_MMV` (all of these kernels off), `GGML_CUDA_NO_KEPLER_Q4K`, `_Q6K` and `_Q3K` (one type back to
+  MMVQ), `GGML_CUDA_MMQ_EMU` (MMQ for dense models on the emulated dp4a). Compile with `-DGGML_CUDA_KEPLER_I2F` for
+  plain int-to-float conversion instead of the 2^23 mantissa trick (the trick costs Q4_K_M / Q8_0 3-5% on a K80 and gains
+  5% on Q3_K_S).
+- **CUDA fusion on Pascal:** fusion is on for the Tesla P100 (compute 6.0: +2.5% Q8_0, +4.9% Q4_K_M decode, bit-exact)
+  and off for other cards below Volta; `GGML_CUDA_FUSION_PASCAL=1` or `=0` overrides it.
+- **Tesla K80 builds:** `scripts/k80/build.sh` builds for sm_37 with CUDA 11.4 and GCC 11 (`scripts/k80/gcc11fix.sh`
+  makes a private copy of GCC 11's `bits/std_function.h` that nvcc 11.4 can parse); notes in `docs/build-k80.md`.
 - **`gemma3` BitNet input norms:** optional RMSNorms in front of every projection (`*_norm_in`), as in
   microsoft/bitnet-embedding-270m; its embeddings match Microsoft's runtime at cosine 0.999.
 - **`llama-probe`** (`tools/probe`): the pooled late-layer direction of a phrase, read out by cosine against the output
