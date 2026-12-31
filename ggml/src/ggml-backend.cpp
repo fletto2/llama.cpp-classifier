@@ -2749,8 +2749,10 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     total_copy_bytes += sp_copy_bytes;
                     if (s < max_print) {
                         const struct ggml_tensor * trig = nullptr;
-                        for (int ni = sp->i_start; ni < sp->i_end && ni < sched->graph.n_nodes; ni++) {
-                            const struct ggml_tensor * nd = sched->graph.nodes[ni];
+                        // the split's own view: i_start/i_end index the caller's graph, while sched->graph has the input copies
+                        // inserted, so indexing sched->graph with them named a node of a later split
+                        for (int ni = 0; ni < sp->graph.n_nodes; ni++) {
+                            const struct ggml_tensor * nd = sp->graph.nodes[ni];
                             if (nd && !ggml_is_view_op(nd->op) && nd->op != GGML_OP_NONE) {
                                 trig = nd;
                                 break;
