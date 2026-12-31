@@ -20,6 +20,7 @@
 #include "classifier.h"
 #include "common.h"
 #include "llama.h"
+#include "gguf.h"
 
 #include "../../src/llama-ext.h" // staging API: llama_set_n_layer_exit
 
@@ -276,13 +277,29 @@ static std::vector<int32_t> parse_layers(const std::string & spec, int32_t n_lay
 }
 
 static int32_t model_n_layer(const std::string & path) {
-    llama_model_params mp = llama_model_default_params();
-    mp.vocab_only = true;
-    llama_model * m = llama_model_load_from_file(path.c_str(), mp);
-    if (!m) fatal("cannot load " + path);
-    const int32_t n = llama_model_n_layer(m);
-    llama_model_free(m);
-    return n;
+    // Read the depth from the GGUF header: a vocab_only model load stops before the hparams (llama_model_n_layer()
+    // returns 0 there), which turned --layers auto into {1} and --layers all into nothing. Same formula as
+    // llama_hparams::n_layer(): block_count minus the NextN (MTP) layers.
+    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (!g) fatal("cannot read " + path);
+    auto get_u32 = [&](const std::string & key, int64_t def) -> int64_t {
+        const int64_t id = gguf_find_key(g, key.c_str());
+        if (id < 0) return def;
+        switch (gguf_get_kv_type(g, id)) {
+            case GGUF_TYPE_UINT32: return gguf_get_val_u32(g, id);
+            case GGUF_TYPE_INT32:  return gguf_get_val_i32(g, id);
+            case GGUF_TYPE_UINT64: return (int64_t) gguf_get_val_u64(g, id);
+            default:               return def;
+        }
+    };
+    const int64_t arch_id = gguf_find_key(g, "general.architecture");
+    const std::string arch = arch_id >= 0 ? gguf_get_val_str(g, arch_id) : "";
+    const int64_t n_all   = get_u32(arch + ".block_count", 0);
+    const int64_t n_nextn = get_u32(arch + ".nextn_predict_layers", 0);
+    gguf_free(g);
+    if (n_all <= n_nextn) fatal("cannot read the layer count (" + arch + ".block_count) from " + path);
+    return (int32_t) (n_all - n_nextn);
 }
 
 static common_classifier_type parse_type(const std::string & s) {
