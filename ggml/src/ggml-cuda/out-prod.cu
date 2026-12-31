@@ -1,6 +1,9 @@
 #include "common-context.cuh"
 #include "out-prod.cuh"
 #include "convert.cuh"
+#include "common-reduce.cuh"
+
+#include <cstdlib>
 
 #include <algorithm>
 #include <cstdint>
@@ -25,6 +28,150 @@ static __global__ void k_compute_out_prod_ptrs(
     ptrs_a[idx] = src0_d + (i3/dps3)*s03 + (i2/dps2)*s02;
     ptrs_b[idx] = src1_d +  i3      *s13 +  i2      *s12;
     ptrs_c[idx] = dst_d  +  i3      *s3  +  i2      *s2;
+}
+
+// opt-in F16 path for the single-GEMM OUT_PROD with a non-F32 src0 (GGML_CUDA_OUTPROD_F16):
+//   1: F16 inputs, F16 compute (the 2x packed-FP16 rate of GP100), F32 accumulation across K slices
+//   2: F16 inputs, F32 compute (tensor cores on Volta and newer)
+// src1 is scaled by a power of two per call so that its max-abs lands in [0.5, 1) before the F16 convert (no underflow
+// of small gradients, no overflow of the F16 products); dst is scaled back at the end. GGML_CUDA_OUTPROD_F16_KC sets the
+// K slice of mode 1 (FP16 accumulation within a slice, F32 across slices; default: the existing 64 Mi-element chunk).
+static int ggml_cuda_out_prod_f16_mode() {
+    static const int mode = [] { const char * e = getenv("GGML_CUDA_OUTPROD_F16"); return e ? atoi(e) : 0; }();
+    return mode;
+}
+
+static int64_t ggml_cuda_out_prod_f16_kc() {
+    static const int64_t kc = [] { const char * e = getenv("GGML_CUDA_OUTPROD_F16_KC"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
+    return kc;
+}
+
+// element (k, n) of op(B) is at x + n*nbn + k*nbk (bytes)
+static __global__ void k_out_prod_absmax(const char * x, const int64_t K, const int64_t N, const size_t nbn, const size_t nbk,
+        unsigned int * amax) {
+    float m = 0.0f;
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < K*N; i += (int64_t) gridDim.x*blockDim.x) {
+        const int64_t k = i % K;
+        const int64_t n = i / K;
+        m = fmaxf(m, fabsf(*(const float *) (x + n*nbn + k*nbk)));
+    }
+    m = warp_reduce_max(m);
+    if (threadIdx.x % WARP_SIZE == 0) {
+        atomicMax(amax, __float_as_uint(m)); // non-negative floats order like their bit patterns
+    }
+}
+
+// scale = 2^-e with max-abs = f*2^e, f in [0.5, 1)
+static __device__ __forceinline__ float out_prod_f16_scale(const unsigned int * amax) {
+    const float m = __uint_as_float(*amax);
+    if (!(m > 0.0f) || !isfinite(m)) {
+        return 1.0f;
+    }
+    int e;
+    frexpf(m, &e);
+    return ldexpf(1.0f, -e);
+}
+
+// y[k + n*K] = scale * B(k, n)
+static __global__ void k_out_prod_to_f16(const char * x, half * y, const int64_t K, const int64_t N, const size_t nbn, const size_t nbk,
+        const unsigned int * amax) {
+    const float s = out_prod_f16_scale(amax);
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < K*N; i += (int64_t) gridDim.x*blockDim.x) {
+        const int64_t k = i % K;
+        const int64_t n = i / K;
+        y[i] = __float2half(s * *(const float *) (x + n*nbn + k*nbk));
+    }
+}
+
+// dst = (first ? 0 : dst) + c, times 1/scale after the last slice; c is F16 (mode 1) or null (mode 2: dst already holds the sum)
+static __global__ void k_out_prod_f16_acc(const half * c, float * dst, const int64_t ne0, const int64_t ne1, const int64_t ldc,
+        const bool first, const bool last, const unsigned int * amax) {
+    const float inv = last ? 1.0f/out_prod_f16_scale(amax) : 1.0f;
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < ne0*ne1; i += (int64_t) gridDim.x*blockDim.x) {
+        const int64_t i0 = i % ne0;
+        const int64_t i1 = i / ne0;
+        float v = c ? __half2float(c[i]) : 0.0f;
+        if (!first || !c) {
+            v += dst[i1*ldc + i0];
+        }
+        dst[i1*ldc + i0] = v*inv;
+    }
+}
+
+static bool ggml_cuda_out_prod_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int mode = ggml_cuda_out_prod_f16_mode();
+    if (mode != 1 && mode != 2) {
+        return false;
+    }
+    const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(src0->type);
+    if (to_fp16 == nullptr) {
+        return false;
+    }
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t K    = src0->ne[1];
+    const int64_t ne0  = dst->ne[0];
+    const int64_t ne1  = dst->ne[1];
+    const int64_t ldc  = dst->nb[1] / sizeof(float);
+    const size_t  nb01 = src0->nb[1];
+
+    cudaStream_t   stream = ctx.stream();
+    cublasHandle_t handle = ctx.cublas_handle();
+
+    // B(k, n) = src1[n, k]
+    ggml_cuda_pool_alloc<unsigned int> amax(ctx.pool(), 1);
+    CUDA_CHECK(cudaMemsetAsync(amax.get(), 0, sizeof(unsigned int), stream));
+    const int64_t nb = std::min<int64_t>((K*ne1 + 255)/256, 1024);
+    k_out_prod_absmax<<<nb, 256, 0, stream>>>((const char *) src1->data, K, ne1, src1->nb[0], src1->nb[1], amax.get());
+    ggml_cuda_pool_alloc<half> b16(ctx.pool(), K*ne1);
+    k_out_prod_to_f16<<<nb, 256, 0, stream>>>((const char *) src1->data, b16.get(), K, ne1, src1->nb[0], src1->nb[1], amax.get());
+    CUDA_CHECK(cudaGetLastError());
+
+    int64_t kc_max = std::max<int64_t>(1, (int64_t(64) << 20) / ne00);
+    if (mode == 1 && ggml_cuda_out_prod_f16_kc() > 0) {
+        kc_max = ggml_cuda_out_prod_f16_kc();
+    }
+    kc_max = std::min(kc_max, K);
+    ggml_cuda_pool_alloc<half> a16(ctx.pool(), kc_max*ne00);
+    ggml_cuda_pool_alloc<half> c16(ctx.pool());
+    if (mode == 1) {
+        c16.alloc(ne0*ne1);
+    }
+
+    const int64_t nbo = std::min<int64_t>((ne0*ne1 + 255)/256, 4096);
+    for (int64_t k0 = 0; k0 < K; k0 += kc_max) {
+        const int64_t kc = std::min(kc_max, K - k0);
+        to_fp16((const char *) src0->data + k0*nb01, a16.get(), kc*ne00, stream);
+        CUDA_CHECK(cudaGetLastError());
+        if (mode == 1) {
+            const half alpha = 1.0f;
+            const half beta  = 0.0f;
+            CUBLAS_CHECK(
+                cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        ne0, ne1, kc,
+                        &alpha, a16.get(),      CUDA_R_16F, ne00,
+                                b16.get() + k0, CUDA_R_16F, K,
+                        &beta,  c16.get(),      CUDA_R_16F, ne0,
+                        CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            k_out_prod_f16_acc<<<nbo, 256, 0, stream>>>(c16.get(), (float *) dst->data, ne0, ne1, ldc, k0 == 0, k0 + kc >= K, amax.get());
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            const float alpha = 1.0f;
+            const float beta  = k0 == 0 ? 0.0f : 1.0f;
+            CUBLAS_CHECK(
+                cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        ne0, ne1, kc,
+                        &alpha, a16.get(),      CUDA_R_16F, ne00,
+                                b16.get() + k0, CUDA_R_16F, K,
+                        &beta,  dst->data,      CUDA_R_32F, ldc,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+    }
+    if (mode == 2) {
+        k_out_prod_f16_acc<<<nbo, 256, 0, stream>>>(nullptr, (float *) dst->data, ne0, ne1, ldc, false, true, amax.get());
+        CUDA_CHECK(cudaGetLastError());
+    }
+    return true;
 }
 
 void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -58,6 +205,9 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // training): convert src0 in chunks of rows along the reduction dimension (ne01) and accumulate into dst,
     // so that the F32 copy stays at most 256 MiB (the whole output.weight of an 8B model would be ~2.5 GB)
     if (src0->type != GGML_TYPE_F32 && ne2 == 1 && ne3 == 1 && ne02 == 1 && ne03 == 1) {
+        if (ggml_cuda_out_prod_f16(ctx, src0, src1, dst)) {
+            return;
+        }
         const to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(src0->type);
         GGML_ASSERT(to_fp32 != nullptr);
 
