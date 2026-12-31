@@ -7327,7 +7327,21 @@ static void ggml_compute_backward(
             if (src0_needs_grads) {
                 float eps;
                 memcpy(&eps, tensor->op_params, sizeof(float));
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_rms_norm_back(ctx, grad, src0, eps));
+                // the backends' RMS_NORM_BACK kernels read contiguous F32 rows: the gradient can arrive as a permuted view
+                // (a transposed consumer) and the forward input as a strided view, so make both contiguous F32 first
+                struct ggml_tensor * g = grad;
+                struct ggml_tensor * x = src0;
+                if (g->type != GGML_TYPE_F32) {
+                    g = ggml_cast(ctx, g, GGML_TYPE_F32);
+                } else if (!ggml_is_contiguous(g)) {
+                    g = ggml_cont(ctx, g);
+                }
+                if (x->type != GGML_TYPE_F32) {
+                    x = ggml_cast(ctx, x, GGML_TYPE_F32);
+                } else if (!ggml_is_contiguous(x)) {
+                    x = ggml_cont(ctx, x);
+                }
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_rms_norm_back(ctx, g, x, eps));
             }
         } break;
         case GGML_OP_MUL_MAT: {

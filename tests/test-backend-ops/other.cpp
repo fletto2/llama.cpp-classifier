@@ -1616,17 +1616,19 @@ struct test_rms_norm : public test_case {
     const bool v; // whether a is a non-contiguous view
     const float eps;
     const bool inplace; // whether to do the operation inplace
+    const bool perm;    // whether the output is transposed before use: its gradient arrives as a non-contiguous view
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne, v, eps, inplace);
+        return perm ? VARS_TO_STR6(type, ne, v, eps, inplace, perm) : VARS_TO_STR5(type, ne, v, eps, inplace);
     }
 
     test_rms_norm(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
             bool v = false,
             float eps = 1e-6f,
-            bool inplace = false)
-        : type(type), ne(ne), v(v), eps(eps), inplace(inplace) {}
+            bool inplace = false,
+            bool perm = false)
+        : type(type), ne(ne), v(v), eps(eps), inplace(inplace), perm(perm) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -1643,6 +1645,9 @@ struct test_rms_norm : public test_case {
             out = ggml_rms_norm_inplace(ctx, a, eps);
         } else {
             out = ggml_rms_norm(ctx, a, eps);
+        }
+        if (perm) {
+            out = ggml_cont(ctx, ggml_permute(ctx, out, 1, 0, 2, 3));
         }
         ggml_set_name(out, "out");
 
@@ -4661,6 +4666,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 
     // in-place tests
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));
+    // a transposed consumer: the gradient reaching RMS_NORM is a permuted view (Gemma 4 LoRA training hit this)
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, false, true));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, true,  1e-6f, false, true));
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_BF16, {64, 5, 4, 3}, false, 1e-6f, true));
     // shapes below exceed the CUDA gridDim.y/gridDim.z limit of 65535 (#27901)
     test_cases.emplace_back(new test_norm        (GGML_TYPE_F32, {4, 1, 65536, 1}, false, 1e-6f));
