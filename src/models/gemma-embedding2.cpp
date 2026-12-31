@@ -214,7 +214,7 @@ ggml_tensor * llama_model_gemma_embedding2::graph::build_inp_per_layer(ggml_tens
 
     ggml_tensor * cur = build_lora_mm(model.per_layer_model_proj, inpL); // [n_embd_per_layer * n_layer, n_tokens]
     cur = ggml_scale(ctx0, cur, 1.0f / sqrtf((float) n_embd));
-    cur = ggml_reshape_3d(ctx0, cur, n_embd_per_layer, n_layer, n_tokens);
+    cur = ggml_reshape_3d(ctx0, cur, n_embd_per_layer, (int64_t) hparams.n_layer(), n_tokens);
 
     cur = build_norm(cur, model.per_layer_proj_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "inp_per_layer", -1);

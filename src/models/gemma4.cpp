@@ -354,7 +354,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             const float tok_embd_scale = sqrtf((float) n_embd_per_layer) / sqrtf(2.0f);
 
             inp_per_layer = ggml_scale     (ctx0, inp_per_layer, tok_embd_scale);
-            inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_per_layer, n_layer, inp_per_layer->ne[1]);
+            inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_per_layer, (int64_t) hparams.n_layer(), inp_per_layer->ne[1]);
 
             // inp_per_layer shape: [n_embd_per_layer, n_tokens, n_layer]
             inp_per_layer = project_per_layer_inputs(inpL, inp_per_layer);
@@ -601,7 +601,7 @@ ggml_tensor * llama_model_gemma4::graph::project_per_layer_inputs(ggml_tensor * 
 
     ggml_tensor * per_layer_proj;
     per_layer_proj = build_lora_mm(model.per_layer_model_proj, inp_batch);
-    per_layer_proj = ggml_reshape_3d(ctx0, per_layer_proj, n_embd_per_layer, n_layer, n_tokens);
+    per_layer_proj = ggml_reshape_3d(ctx0, per_layer_proj, n_embd_per_layer, (int64_t) hparams.n_layer(), n_tokens);
 
     const float proj_eps = hparams.f_norm_rms_eps / (per_layer_projection_scale * per_layer_projection_scale);
     per_layer_proj = ggml_rms_norm(ctx0, per_layer_proj, proj_eps);

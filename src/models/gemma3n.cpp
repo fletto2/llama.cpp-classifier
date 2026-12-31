@@ -335,7 +335,7 @@ ggml_tensor * llama_model_gemma3n::graph::build_inp_per_layer() {
         ggml_set_input(inp->tokens);
         res->t_inp_tokens = inp->tokens;
         inp_per_layer = ggml_get_rows  (ctx0, model.per_layer_tok_embd, inp->tokens);
-        inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_altup, n_layer, n_tokens);
+        inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_altup, (int64_t) hparams.n_layer(), n_tokens);
         inp_per_layer = ggml_scale     (ctx0, inp_per_layer, tok_embd_scale);
         cb(inp_per_layer, "inp_per_layer_selected", -1);
         res->add_input(std::move(inp));
@@ -350,7 +350,7 @@ ggml_tensor * llama_model_gemma3n::graph::build_inp_per_layer() {
         inp_per_layer = ggml_scale(ctx0, inp_per_layer, tok_embd_scale);
 
         // Reshape to [n_embd_altup, n_layer, 1]
-        inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_altup, n_layer, 1);
+        inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_altup, (int64_t) hparams.n_layer(), 1);
         cb(inp_per_layer, "inp_per_layer_multimodal", -1);
     }
     return inp_per_layer;
@@ -366,7 +366,7 @@ ggml_tensor * llama_model_gemma3n::graph::project_per_layer_inputs(ggml_tensor *
     ggml_tensor * per_layer_proj;
     per_layer_proj = build_lora_mm(model.per_layer_model_proj, inp_batch);
     per_layer_proj = ggml_scale     (ctx0, per_layer_proj, per_layer_projection_scale);
-    per_layer_proj = ggml_reshape_3d(ctx0, per_layer_proj, n_embd_altup, n_layer, n_tokens);
+    per_layer_proj = ggml_reshape_3d(ctx0, per_layer_proj, n_embd_altup, (int64_t) hparams.n_layer(), n_tokens);
 
     per_layer_proj = build_norm(per_layer_proj, model.per_layer_proj_norm, NULL, LLM_NORM_RMS, -1);
     cb(per_layer_proj, "per_layer_proj", -1);
